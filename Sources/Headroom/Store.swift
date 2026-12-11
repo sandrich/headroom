@@ -17,6 +17,7 @@ enum Prefs {
     static let showClaude = "show.claude"
     static let showGrok = "show.grok"
     static let showCodex = "show.codex"
+    static let showAntigravity = "show.antigravity"
     static let interval = "interval"
     /// Draw the menu bar strip in color instead of as a monochrome template.
     static let colorMenuBar = "menubar.color"
@@ -29,7 +30,7 @@ enum Prefs {
     static func register() {
         UserDefaults.standard.register(defaults: [
             showCPU: true, showGPU: false, showMem: true, showBattery: false, showNet: false,
-            showClaude: true, showGrok: true, showCodex: true, colorMenuBar: false, interval: 1.0,
+            showClaude: true, showGrok: true, showCodex: true, showAntigravity: true, colorMenuBar: false, interval: 1.0,
             awakeForAgents: false, awakeDisplay: false,
         ])
     }
@@ -50,6 +51,7 @@ enum Palette {
     static let bedrock = NSColor(srgbRed: 1.00, green: 0.60, blue: 0.00, alpha: 1)
     static let opencode = NSColor(srgbRed: 0.95, green: 0.45, blue: 0.70, alpha: 1)
     static let codex = NSColor(srgbRed: 0.40, green: 0.80, blue: 0.75, alpha: 1)
+    static let antigravity = NSColor(srgbRed: 0.36, green: 0.56, blue: 0.98, alpha: 1)
 
     static func severity(_ pct: Double?, base: NSColor) -> NSColor {
         guard let pct else { return base }
@@ -106,6 +108,9 @@ final class Store: ObservableObject {
     @Published var codexLimits: CodexLimits?
     @Published var codexError: String?
     @Published var codexUsage: UsageSummary?
+    @Published var antigravityAvailable = false
+    @Published var antigravityLimits: AntigravityLimits?
+    @Published var antigravityError: String?
     /// Account-wide Bedrock usage from CloudWatch, and the subset Claude Code logged locally.
     @Published var bedrockCloud: BedrockUsage?
     @Published var bedrockCloudUsage: UsageSummary?

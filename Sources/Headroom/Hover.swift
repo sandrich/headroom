@@ -157,6 +157,7 @@ struct HoverView: View {
                     Text(store.grokError ?? "Loading").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             case .codex: limits(store.codexLimits?.all ?? [], error: store.codexError)
+            case .antigravity: limits(store.antigravityLimits?.all ?? [], error: store.antigravityError)
             case .awake:
                 VStack(alignment: .leading, spacing: 3) {
                     Text(awakeStatus(store))
@@ -184,6 +185,7 @@ struct HoverView: View {
         case .claude: return "CLAUDE LIMITS"
         case .grok: return "GROK CREDITS"
         case .codex: return "CODEX LIMITS"
+        case .antigravity: return "ANTIGRAVITY LIMITS"
         case .awake: return "KEEP AWAKE"
         }
     }

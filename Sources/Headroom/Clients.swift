@@ -368,6 +368,136 @@ final class CodexClient {
     }
 }
 
+// MARK: - Antigravity plan limits
+
+struct AntigravityGroup {
+    var name: String
+    /// Buckets ordered short-window first (e.g. Session (5h), Weekly).
+    var limits: [LimitEntry]
+}
+
+struct AntigravityLimits {
+    var groups: [AntigravityGroup]
+    var fetchedAt: Date
+
+    /// Flat list for the menu bar gauges and hover panel, labeled with both group and window.
+    var all: [LimitEntry] {
+        groups.flatMap { g in
+            g.limits.map { e in
+                var labeled = e
+                let windowLabel = e.name == "Session (5h)" ? "5h" : e.name
+                labeled.name = g.name.isEmpty ? e.name : "\(g.name) · \(windowLabel)"
+                return labeled
+            }
+        }
+    }
+
+    /// Groups buckets with the same window name across model groups, in first-seen order,
+    /// so each dashboard row draws one bar per model group.
+    func rows() -> [[(group: Int, entry: LimitEntry)]] {
+        var out: [[(group: Int, entry: LimitEntry)]] = []
+        for (i, g) in groups.enumerated() {
+            for e in g.limits {
+                if let idx = out.firstIndex(where: { $0[0].entry.name == e.name }) { out[idx].append((i, e)) }
+                else { out.append([(i, e)]) }
+            }
+        }
+        return out
+    }
+}
+
+/// Reads Antigravity model quota via `agy usage --json`. Auth and token refresh stay entirely inside `agy`.
+final class AntigravityClient {
+    private var agyCLI: String? {
+        var candidates = [
+            homeDir.appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            "/usr/bin/agy",
+        ]
+        if let path = ProcessInfo.processInfo.environment["PATH"] {
+            candidates += path.split(separator: ":").map { "\($0)/agy" }
+        }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    func fetch() async throws -> AntigravityLimits {
+        let stateDir = homeDir.appendingPathComponent(".gemini/antigravity-cli").path
+        guard let cli = agyCLI, FileManager.default.fileExists(atPath: stateDir) else { throw ClientError.notConfigured }
+        return try await Task.detached(priority: .utility) {
+            guard let out = runProcess(cli, ["usage", "--json"], timeout: 20, captureOutput: true, captureErrors: true) else {
+                throw ClientError.notConfigured
+            }
+            let json = Self.decodeJSON(out.output)
+            if out.status != 0 || (json?.string("status") != nil && json?.string("status") != "SUCCESS") {
+                let errText = [json?.string("error"), json?.string("response"), String(decoding: out.errors, as: UTF8.self)]
+                    .compactMap { $0 }.joined(separator: "\n")
+                throw Self.cliError(errText)
+            }
+            guard let json else { throw ClientError.badResponse }
+            return try Self.parse(json)
+        }.value
+    }
+
+    static func decodeJSON(_ data: Data) -> [String: Any]? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { return obj }
+        guard let idx = data.firstIndex(of: UInt8(ascii: "{")) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data[idx...]) as? [String: Any]
+    }
+
+    static func parse(_ json: [String: Any], now: Date = Date()) throws -> AntigravityLimits {
+        if let status = json.string("status"), status != "SUCCESS" {
+            throw cliError(json.string("error") ?? json.string("response") ?? "Antigravity usage failed")
+        }
+        let rawGroups = json.dict("command")?.dict("data")?["groups"] as? [[String: Any]] ?? []
+        var groups: [AntigravityGroup] = []
+        for g in rawGroups {
+            let groupName = shortGroupName(g.string("name") ?? "")
+            var entries: [(rank: Int, entry: LimitEntry)] = []
+            for (i, b) in (g["buckets"] as? [[String: Any]] ?? []).enumerated() {
+                guard let remaining = b.double("remaining_fraction") else { continue }
+                let used = min(100, max(0, (1 - remaining) * 100))
+                let (name, window, rank) = bucketMeta(window: b.string("window"), rawName: b.string("name"))
+                let id = b.string("id") ?? "\(groupName)-\(i)"
+                entries.append((rank, LimitEntry(id: id, name: name, percent: used,
+                                                 resetsAt: ISO.parse(b.string("reset_time")), window: window)))
+            }
+            let sorted = entries.sorted { $0.rank < $1.rank }.map(\.entry)
+            if !sorted.isEmpty { groups.append(AntigravityGroup(name: groupName, limits: sorted)) }
+        }
+        guard !groups.isEmpty else { throw ClientError.badResponse }
+        return AntigravityLimits(groups: groups, fetchedAt: now)
+    }
+
+    static func shortGroupName(_ name: String) -> String {
+        var s = name.trimmingCharacters(in: .whitespaces)
+        if let r = s.range(of: #"\s+models$"#, options: [.regularExpression, .caseInsensitive]) { s.removeSubrange(r) }
+        return s.replacingOccurrences(of: " and ", with: " & ")
+    }
+
+    private static func bucketMeta(window: String?, rawName: String?) -> (name: String, seconds: TimeInterval?, rank: Int) {
+        switch window?.lowercased() {
+        case "5h": return ("Session (5h)", 5 * 3600, 0)
+        case "daily": return ("Daily", 86400, 1)
+        case "weekly": return ("Weekly", 7 * 86400, 2)
+        case "monthly": return ("Monthly", 30 * 86400, 3)
+        default:
+            let fallback = rawName?.replacingOccurrences(of: " Limit Remaining", with: "")
+                .trimmingCharacters(in: .whitespaces) ?? "Limit"
+            return (fallback.isEmpty ? "Limit" : fallback, nil, 4)
+        }
+    }
+
+    static func cliError(_ text: String) -> Error {
+        let lower = text.lowercased()
+        let unconfigured = ["api key", "not logged in", "not authenticated", "unauthenticated", "sign in",
+                            "login required", "unknown command", "unknown flag", "not available"]
+        if unconfigured.contains(where: { lower.contains($0) }) { return ClientError.notConfigured }
+        let line = text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return ClientError.notLoggedIn(line.map { String($0.prefix(120)) } ?? "agy usage failed")
+    }
+}
+
 // MARK: - AWS Bedrock usage
 
 /// Which AWS profile and regions to read Bedrock metrics from.

@@ -20,21 +20,22 @@ One compact, native-looking item in the menu bar. Click it for a dashboard with 
 
 **Menu bar**
 - One line, monochrome, tinted by macOS like every other menu bar item
-- CPU and GPU with live sparklines, memory, battery
+- CPU and GPU with live sparklines, memory, battery, network upload/download speed
 - Claude Code limits as three slim gauges (5h session, weekly, per-model weekly such as Fable)
-- Grok credits gauge
+- Grok credits, Codex limits and Antigravity model quota gauges
 - Each item can be switched on or off; sampling every 0.5 to 5 seconds
 
 **Hover**
-- CPU, GPU, memory, battery: top apps (helper processes are grouped under their app)
-- Claude, Grok: exact limit percentages and reset times
+- CPU, GPU, memory, battery, network: top apps (helper processes are grouped under their app)
+- Claude, Grok, Codex, Antigravity: exact limit percentages and reset times
 
 **Dashboard**
-- Live charts for CPU (with per-core bars), GPU and memory; battery state, power draw, health and cycles
+- Live charts for CPU (with per-core bars), GPU, memory and network (with interface, IP and daily totals); battery state, power draw, health and cycles
 - Claude Code plan limits with reset countdowns and a pace marker (where you would be if usage were spread evenly)
 - Claude Code usage credits: the extra usage spent of the monthly limit, for each account
 - Grok weekly credits
 - Codex plan limits, including the workspace spend limit and prepaid credits when the plan has them
+- Antigravity model quota (5h and weekly limits per model group) with reset countdowns and pace markers
 - AWS Bedrock: account-wide Claude tokens and estimated cost from CloudWatch, or, without AWS access, the Claude Code sessions that ran through Bedrock
 - Combined token usage for Claude Code, Grok and Bedrock: today, last 7 days, last 30 days, tokens and cost, a 30-day chart by model family, and a per-model table, similar to [ccusage](https://github.com/ryoppippi/ccusage)
 
@@ -54,6 +55,7 @@ Providers you do not use are hidden automatically.
 - Optional: [Claude Code](https://claude.com/claude-code) signed in with a Claude subscription
 - Optional: the [Grok CLI](https://x.ai/cli) signed in (`grok login`)
 - Optional: Codex signed in, through the ChatGPT desktop app or the Codex CLI (`codex login`)
+- Optional: [Antigravity CLI](https://antigravity.google) (`agy` 1.5.22+) signed in (`agy login`)
 - Optional: the [AWS CLI](https://aws.amazon.com/cli/) with a profile that can call `cloudwatch:GetMetricData` in your Bedrock regions
 
 ## Install
@@ -88,6 +90,7 @@ Everything is sampled locally and cheaply. Steady-state cost is around 1% of one
 | Memory | `host_statistics64` (app + wired + compressed, like Activity Monitor), memory pressure via `sysctl` |
 | GPU | IOKit `IOAccelerator` `PerformanceStatistics` |
 | Battery | IOKit power sources and `AppleSmartBattery` |
+| Network | 64-bit `en*` interface byte counters via `sysctl NET_RT_IFLIST2`; top apps via `nettop -t external` while hovering |
 | Top apps | `libproc` (`proc_pid_rusage`) and per-client GPU time from the GPU driver's IORegistry entries; only sampled while a hover panel is open |
 | Claude Code limits | The usage endpoint Claude Code itself uses, authenticated with Claude Code's OAuth token from the login keychain (read via `/usr/bin/security`; never stored, logged or refreshed by Headroom) |
 | Claude Code tokens | `~/.claude/projects/**/*.jsonl`, plus Cowork sessions from the desktop app (`~/Library/Application Support/Claude*/local-agent-mode-sessions/**/.claude/projects`), tailed incrementally by byte offset and cached in `~/Library/Application Support/Headroom` |
@@ -95,6 +98,7 @@ Everything is sampled locally and cheaply. Steady-state cost is around 1% of one
 | Grok tokens | `~/.grok/sessions/*/*/usage.json` |
 | Codex limits | The usage endpoint Codex itself uses (`chatgpt.com/backend-api/wham/usage`), with the ChatGPT token from `~/.codex/auth.json`, written by the Codex CLI or the ChatGPT desktop app. Headroom never refreshes or writes it. |
 | Codex tokens | `token_usage_record` lines in `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex/archived_sessions`, deduplicated by response id |
+| Antigravity limits | `agy usage --json` (refreshed every 3 minutes in the background and on opening the dashboard; auth stays inside `agy`) |
 | Bedrock (Claude Code) | Claude Code and Cowork transcripts whose message ids start with `msg_bdrk_`, kept apart from subscription usage |
 | Bedrock (account-wide) | `aws cloudwatch get-metric-data` with a `SEARCH` over the `AWS/Bedrock` token and invocation metrics for every Claude model id, hourly sums for 30 days, refreshed every 30 minutes and cached per region. Credentials stay with the AWS CLI (SSO, `credential_process` and so on all work). When CloudWatch has data it replaces the local Bedrock figures, since it already includes them. |
 | Updates | [Sparkle](https://sparkle-project.org), reading `appcast.xml` from the latest GitHub release; updates are verified against the EdDSA public key in `Info.plist` |

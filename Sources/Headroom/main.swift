@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let claudeClient = ClaudeLimitsClient()
     private let grokClient = GrokClient()
     private let codexClient = CodexClient()
+    private let antigravityClient = AntigravityClient()
     private let bedrockClient = BedrockClient()
     private let ledger = Ledger()
     private let keepAwake = KeepAwake()
@@ -20,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var tick = 0
     private var ledgerBusy = false
     private var claudeBackoffUntil = Date.distantPast
+    private var antigravityBusy = false
+    private var lastAntigravityFetch = Date.distantPast
     private var bedrockBusy = false
     private var currentInterval = 0.0
     private var showingNet = false
@@ -216,6 +219,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             redraw()
         } }
+        // `agy usage --json` spawns the CLI (~0.3s CPU), so poll every 3 min in the background and on open/force.
+        let agyMinAge: TimeInterval = force ? 0 : (all ? 30 : 180)
+        if all || Prefs.bool(Prefs.showAntigravity), !antigravityBusy,
+           Date().timeIntervalSince(lastAntigravityFetch) >= agyMinAge {
+            antigravityBusy = true
+            Task { @MainActor in
+                defer { antigravityBusy = false }
+                do {
+                    store.antigravityLimits = try await antigravityClient.fetch()
+                    store.antigravityError = nil
+                    store.antigravityAvailable = true
+                    lastAntigravityFetch = Date()
+                } catch ClientError.notConfigured {
+                    store.antigravityAvailable = false
+                    store.antigravityLimits = nil
+                    store.antigravityError = nil
+                    lastAntigravityFetch = Date()
+                } catch {
+                    if store.antigravityLimits != nil { store.antigravityError = error.localizedDescription }
+                    lastAntigravityFetch = Date()
+                }
+                redraw()
+            }
+        }
     }
 
     private func refreshUsage() {

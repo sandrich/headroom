@@ -51,6 +51,10 @@ enum StatusRenderer {
             add(.codex, gauges(symbol: "chevron.left.forwardslash.chevron.right", fallback: "CX", tint: Palette.codex,
                                values: store.codexLimits?.all.map(\.percent) ?? [nil]))
         }
+        if Prefs.bool(Prefs.showAntigravity), store.antigravityAvailable {
+            add(.antigravity, gauges(symbol: "atom", fallback: "AG", tint: Palette.antigravity,
+                                     values: store.antigravityLimits?.all.map(\.percent) ?? [nil]))
+        }
         if store.awake {
             add(.awake, icon("cup.and.saucer.fill", "AW"))
         }

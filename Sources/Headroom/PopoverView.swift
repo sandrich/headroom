@@ -13,6 +13,7 @@ extension Color {
     static let bedrock = Color(nsColor: Palette.bedrock)
     static let opencode = Color(nsColor: Palette.opencode)
     static let codex = Color(nsColor: Palette.codex)
+    static let antigravity = Color(nsColor: Palette.antigravity)
 
     static func severity(_ pct: Double, base: Color) -> Color {
         pct >= 90 ? .red : pct >= 75 ? .orange : base
@@ -577,6 +578,8 @@ struct LimitsCard: View {
     /// Extra Claude accounts cycle through colors that stay apart from the Claude orange.
     private static let accountTints: [Color] = [.cpu, .gpu, .mem]
     private func tint(_ account: Int) -> Color { account == 0 ? .claude : Self.accountTints[(account - 1) % Self.accountTints.count] }
+    private static let agyTints: [Color] = [.antigravity, .gpu, .mem, .codex]
+    private func agyTint(_ group: Int) -> Color { Self.agyTints[group % Self.agyTints.count] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -636,12 +639,29 @@ struct LimitsCard: View {
                     Text("\(err), showing data from \(Fmt.ago(store.codexLimits?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
                 }
             }
-            if store.bedrockAvailable {
+            if store.antigravityAvailable {
                 if store.claudeHasAccounts || store.grokAvailable || store.codexAvailable { Divider().opacity(0.5) }
+                let groups = store.antigravityLimits?.groups ?? []
+                CardHeader(title: "Antigravity", icon: "atom", tint: .antigravity, trailing: groups.first?.name,
+                           badges: groups.dropFirst().enumerated().map { i, g in (g.name, agyTint(i + 1)) })
+                if let l = store.antigravityLimits {
+                    let rows = l.rows()
+                    ForEach(rows.indices, id: \.self) { r in
+                        LimitRow(bars: rows[r].map { ($0.entry, agyTint($0.group)) })
+                    }
+                } else {
+                    Text(store.antigravityError ?? "Loading limits...").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                if let err = store.antigravityError, store.antigravityLimits != nil {
+                    Text("\(err), showing data from \(Fmt.ago(store.antigravityLimits?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
+                }
+            }
+            if store.bedrockAvailable {
+                if store.claudeHasAccounts || store.grokAvailable || store.codexAvailable || store.antigravityAvailable { Divider().opacity(0.5) }
                 BedrockSection(store: store)
             }
-            if !store.claudeHasAccounts && !store.grokAvailable && !store.codexAvailable && !store.bedrockAvailable {
-                Text("No Claude Code, Grok, Codex or AWS Bedrock account found").font(.system(size: 11)).foregroundStyle(.secondary)
+            if !store.claudeHasAccounts && !store.grokAvailable && !store.codexAvailable && !store.antigravityAvailable && !store.bedrockAvailable {
+                Text("No Claude Code, Grok, Codex, Antigravity or AWS Bedrock account found").font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
         .padding(12)
@@ -808,6 +828,7 @@ struct Footer: View {
     @AppStorage(Prefs.showClaude) private var showClaude = true
     @AppStorage(Prefs.showGrok) private var showGrok = true
     @AppStorage(Prefs.showCodex) private var showCodex = true
+    @AppStorage(Prefs.showAntigravity) private var showAntigravity = true
     @AppStorage(Prefs.colorMenuBar) private var colorMenuBar = false
     @AppStorage(Prefs.interval) private var interval = 1.0
     @AppStorage(Prefs.awakeForAgents) private var awakeForAgents = false
@@ -826,6 +847,7 @@ struct Footer: View {
                     if store.claudeAvailable { Toggle("Claude limits", isOn: $showClaude) }
                     if store.grokAvailable { Toggle("Grok credits", isOn: $showGrok) }
                     if store.codexAvailable { Toggle("Codex limits", isOn: $showCodex) }
+                    if store.antigravityAvailable { Toggle("Antigravity limits", isOn: $showAntigravity) }
                     Toggle("Colors", isOn: $colorMenuBar)
                 }
                 Picker("Update every", selection: $interval) {

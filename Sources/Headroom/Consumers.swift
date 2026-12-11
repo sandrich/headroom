@@ -3,7 +3,7 @@ import Darwin
 import IOKit
 
 enum SegmentKind {
-    case cpu, gpu, memory, battery, network, claude, grok, codex, awake
+    case cpu, gpu, memory, battery, network, claude, grok, codex, antigravity, awake
 }
 
 struct Consumer: Identifiable {
