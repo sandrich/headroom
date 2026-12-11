@@ -67,7 +67,7 @@ struct UsageSummary {
 
 extension UsageSummary {
     /// Adds two providers' summaries; the 5h window is Claude-only and comes from `a`.
-    /// Model ids must not overlap between the two (Bedrock rows are prefixed or region-qualified).
+    /// Overlapping `(day, family)` bars and model rows (for example Claude models run via Antigravity) are merged.
     static func combine(_ a: UsageSummary?, _ b: UsageSummary?) -> UsageSummary? {
         guard var r = a ?? b else { return nil }
         guard let a, let b else { return r }
@@ -75,8 +75,28 @@ extension UsageSummary {
         r.today = add(a.today, b.today)
         r.week = add(a.week, b.week)
         r.month = add(a.month, b.month)
-        r.bars = (a.bars + b.bars).sorted { ($0.day, $0.family) < ($1.day, $1.family) }
-        r.models = (a.models + b.models).sorted { $0.tokens > $1.tokens }
+        var barsById: [String: DayBar] = [:]
+        for bar in a.bars + b.bars {
+            if var existing = barsById[bar.id] {
+                existing.tokens += bar.tokens
+                existing.cost += bar.cost
+                barsById[bar.id] = existing
+            } else {
+                barsById[bar.id] = bar
+            }
+        }
+        r.bars = barsById.values.sorted { ($0.day, $0.family) < ($1.day, $1.family) }
+        var modelsById: [String: ModelRow] = [:]
+        for row in a.models + b.models {
+            if var existing = modelsById[row.id] {
+                existing.tokens += row.tokens
+                existing.cost = (existing.cost != nil && row.cost != nil) ? existing.cost! + row.cost! : nil
+                modelsById[row.id] = existing
+            } else {
+                modelsById[row.id] = row
+            }
+        }
+        r.models = modelsById.values.sorted { $0.tokens > $1.tokens }
         return r
     }
 }
@@ -87,6 +107,7 @@ func modelFamily(_ model: String) -> String {
     if m.hasPrefix("grok") { return "Grok" }
     if m.hasPrefix("glm") { return "GLM" }
     if m.hasPrefix("gpt") { return "GPT" }
+    if m.hasPrefix("gemini") { return "Gemini" }
     return model
 }
 
@@ -104,6 +125,9 @@ final class Pricing {
     static let shared = Pricing()
     private let lock = NSLock()
     private var table: [String: Price] = [:]
+    private var _revision = 0
+    /// Incremented whenever the price table finishes downloading, so Ledger invalidates cached summaries.
+    var revision: Int { lock.withLock { _revision } }
     private let file = appSupportDir.appendingPathComponent("pricing.json")
     private let source = URL(string: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json")!
 
@@ -113,8 +137,9 @@ final class Pricing {
         }
         let age = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
             .map { -$0.timeIntervalSinceNow } ?? .infinity
-        // A table cached before GLM prices were kept has no zai/ rows; fetch it again.
-        if age > 86400 || !table.keys.contains(where: { $0.hasPrefix("zai/") }) || !table.keys.contains(where: { $0.hasPrefix("gpt-") }) { Task.detached { await self.download() } }
+        // A table cached before newer providers' prices were kept lacks their prefixes; fetch it again.
+        if age > 86400 || !table.keys.contains(where: { $0.hasPrefix("zai/") }) || !table.keys.contains(where: { $0.hasPrefix("gpt-") })
+            || !table.keys.contains(where: { $0.hasPrefix("gemini/") }) { Task.detached { await self.download() } }
     }
 
     private func download() async {
@@ -122,8 +147,9 @@ final class Pricing {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         var t: [String: Price] = [:]
         // Bedrock ids (`anthropic.claude-...`, `au.anthropic.claude-...-v1:0`) carry regional prices.
-        // `zai/glm-...` prices the GLM models OpenCode runs, looked up by bare id below; `gpt-...` the Codex models.
-        for (k, v) in json where k.hasPrefix("claude") || k.contains("anthropic.claude") || k.hasPrefix("zai/") || k.hasPrefix("gpt-") {
+        // `zai/glm-...` prices OpenCode GLM models; `gpt-...` Codex models; `gemini/...` / `gemini-...` Antigravity models.
+        for (k, v) in json where k.hasPrefix("claude") || k.contains("anthropic.claude") || k.hasPrefix("zai/")
+            || k.hasPrefix("gpt-") || k.hasPrefix("gemini-") || k.hasPrefix("gemini/") {
             guard let v = v as? [String: Any], let input = v.double("input_cost_per_token"),
                   let output = v.double("output_cost_per_token") else { continue }
             let write = v.double("cache_creation_input_token_cost") ?? input * 1.25
@@ -132,7 +158,7 @@ final class Pricing {
                          cacheRead: v.double("cache_read_input_token_cost") ?? input * 0.1)
         }
         guard !t.isEmpty else { return }
-        lock.withLock { table = t; resolved = [:] }
+        lock.withLock { table = t; resolved = [:]; _revision += 1 }
         if let data = try? JSONEncoder().encode(t) { try? data.write(to: file, options: .atomic) }
     }
 
@@ -147,9 +173,14 @@ final class Pricing {
             var base = model.hasPrefix(Ledger.bedrockPrefix) ? String(model.dropFirst(Ledger.bedrockPrefix.count)) : model
             if let r = base.range(of: "anthropic.") { base = String(base[r.upperBound...]) }
             if let r = base.range(of: #"-v\d+(:\d+)?$"#, options: .regularExpression) { base = String(base[..<r.lowerBound]) }
-            if p == nil { p = table[base] ?? table["zai/" + base] }
+            if p == nil { p = table[base] ?? table["gemini/" + base] ?? table["zai/" + base] }
             // claude-haiku-4-5-20251001 -> claude-haiku-4-5
             if p == nil, let r = base.range(of: #"-\d{8}$"#, options: .regularExpression) { p = table[String(base[..<r.lowerBound])] }
+            // gemini-4-neon-xhigh -> gemini-4-neon
+            if p == nil {
+                let norm = Ledger.normalizeAntigravityModel(base)
+                if norm != base { p = table[norm] ?? table["gemini/" + norm] }
+            }
             if !table.isEmpty { resolved[model] = p }
             return p
         }
@@ -181,12 +212,14 @@ final class Ledger {
         var codex: [String: CodexFile]?
         var opencode: [String: CodexTurn]?
         var opencodeUpdated: Int64?
+        var antigravity: [String: CodexFile]?
     }
     private struct GrokTurn: Codable { var key: String; var hour: Int; var model: String; var agg: Agg }
     private struct GrokFile: Codable { var mtime: Date; var turns: [GrokTurn] }
     struct CodexTurn: Codable { var key: String; var hour: Int; var model: String; var agg: Agg }
     struct CodexFile: Codable { var offset: UInt64 = 0; var model = "gpt"; var turns: [CodexTurn] = [] }
     private static let codexNeedles = [Array(#""turn_context""#.utf8), Array(#""token_usage_record""#.utf8)]
+    private static let antigravityNeedle = Array(#""input_tokens":"#.utf8)
 
     static let retentionDays = 32
 
@@ -197,6 +230,7 @@ final class Ledger {
     private var lastSave = Date.distantPast
     private var grokFiles: [String: GrokFile] = [:]
     private var codexFiles: [String: CodexFile] = [:]
+    private var antigravityFiles: [String: CodexFile] = [:]
     private var opencodeHours: [Int: [String: Agg]] = [:]
     private var opencodeStamp = Date.distantPast
     /// OpenCode messages by id, read incrementally by time_updated; the hour buckets are rebuilt from them.
@@ -204,15 +238,16 @@ final class Ledger {
     private var opencodeUpdated: Int64 = 0
     /// Transcripts modified in the last two hours; tailed on every refresh between full scans.
     private var hotFiles: Set<String> = []
-    /// Grok usage files and Codex rollouts to re-stat between full scans, like `hotFiles`.
+    /// Grok usage files, Codex rollouts and Antigravity transcripts to re-stat between full scans, like `hotFiles`.
     private var grokHot: Set<String> = []
     private var codexHot: Set<String> = []
+    private var antigravityHot: Set<String> = []
     private var lastFullScan = Date.distantPast
-    /// Newest transcript write seen (Claude, Grok, Codex or OpenCode), used to tell when an agent is working.
+    /// Newest transcript write seen (Claude, Grok, Codex, OpenCode or Antigravity), used to tell when an agent is working.
     private var lastActivity = Date.distantPast
     private var changeCounter = 0
     private var lastSummaryKey = ""
-    private var cachedSummaries: (UsageSummary, UsageSummary, UsageSummary, UsageSummary, UsageSummary)?
+    private var cachedSummaries: (UsageSummary, UsageSummary, UsageSummary, UsageSummary, UsageSummary, UsageSummary)?
     private let cacheFile = appSupportDir.appendingPathComponent("claude-ledger.json")
     private let usageNeedle = Array(#""usage":{"#.utf8)
 
@@ -248,7 +283,8 @@ final class Ledger {
     /// Scans for new data and returns summaries. `progress` reports indexing on first run.
     func refresh(windowStart: Date?, progress: @escaping (String?) -> Void,
                  completion: @escaping (_ claude: UsageSummary, _ grok: UsageSummary, _ bedrock: UsageSummary,
-                                        _ opencode: UsageSummary, _ codex: UsageSummary, _ lastActivity: Date) -> Void) {
+                                        _ opencode: UsageSummary, _ codex: UsageSummary, _ antigravity: UsageSummary,
+                                        _ lastActivity: Date) -> Void) {
         queue.async { [self] in
             if !loaded { loadCache(); loaded = true }
             let full = Date().timeIntervalSince(lastFullScan) >= 300
@@ -256,6 +292,7 @@ final class Ledger {
                 scanClaude(progress: progress)
                 scanGrok(full: true)
                 scanCodex(full: true)
+                scanAntigravity(full: true)
                 scanOpenCode()
                 lastFullScan = Date()
             } else {
@@ -263,6 +300,7 @@ final class Ledger {
                 tailHotFiles()
                 scanGrok(full: false)
                 scanCodex(full: false)
+                scanAntigravity(full: false)
                 scanOpenCode()
             }
             // Encoding the cache is the most expensive step, so only persist occasionally (and on quit).
@@ -270,18 +308,19 @@ final class Ledger {
                 saveCache()
             }
             progress(nil)
-            // Summaries only change with new data, a new window, or a new day.
-            let key = "\(changeCounter)|\(windowStart?.timeIntervalSince1970 ?? 0)|\(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)"
+            // Summaries only change with new data, fresh pricing, a new window, or a new day.
+            let key = "\(changeCounter)|\(Pricing.shared.revision)|\(windowStart?.timeIntervalSince1970 ?? 0)|\(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)"
             if key != lastSummaryKey || cachedSummaries == nil {
                 cachedSummaries = (Self.summarize(claudeHours(bedrock: false), windowStart: windowStart),
                                    Self.summarize(grokHours(), windowStart: nil),
                                    Self.summarize(claudeHours(bedrock: true), windowStart: nil),
                                    Self.summarize(opencodeHours, windowStart: nil),
-                                   Self.summarize(codexHours(), windowStart: nil))
+                                   Self.summarize(codexHours(), windowStart: nil),
+                                   Self.summarize(antigravityHours(), windowStart: nil))
                 lastSummaryKey = key
             }
             let c = cachedSummaries!
-            completion(c.0, c.1, c.2, c.3, c.4, lastActivity)
+            completion(c.0, c.1, c.2, c.3, c.4, c.5, lastActivity)
         }
     }
 
@@ -635,6 +674,101 @@ final class Ledger {
 
     private func codexHours() -> [Int: [String: Agg]] { Self.bucket(codexFiles.values.flatMap(\.turns)) }
 
+    // MARK: Antigravity
+
+    /// Antigravity writes one append-only transcript per conversation under
+    /// ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl (and ~/.gemini/antigravity/brain).
+    private func scanAntigravity(full: Bool) {
+        let roots = [
+            homeDir.appendingPathComponent(".gemini/antigravity-cli/brain"),
+            homeDir.appendingPathComponent(".gemini/antigravity/brain"),
+        ]
+        let r = Self.scanAntigravity(roots: roots, full: full, files: &antigravityFiles, hot: &antigravityHot)
+        lastActivity = max(lastActivity, r.newest)
+        if r.changed > 0 { changeCounter += r.changed; dirty = true }
+    }
+
+    static func scanAntigravity(roots: [URL], full: Bool, now: Date = Date(), files: inout [String: CodexFile],
+                                hot: inout Set<String>) -> (changed: Int, newest: Date) {
+        let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86400)
+        let hotCutoff = now.addingTimeInterval(-2 * 3600)
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        let fm = FileManager.default
+        var present = Set<String>()
+        var changed = 0
+        var newest = Date.distantPast
+        func visit(_ url: URL, conversationId: String) {
+            guard let v = try? url.resourceValues(forKeys: Set(keys)), let mtime = v.contentModificationDate,
+                  mtime >= cutoff else { return }
+            present.insert(url.path)
+            if mtime >= hotCutoff { hot.insert(url.path) }
+            newest = max(newest, mtime)
+            let size = UInt64(v.fileSize ?? 0)
+            var f = files[url.path] ?? CodexFile(offset: 0, model: "gemini", turns: [])
+            if f.offset == size { return }
+            if size < f.offset { f = CodexFile(offset: 0, model: "gemini", turns: []) }
+            f.offset = parseAntigravityTranscript(url.path, from: f.offset, conversationId: conversationId,
+                                                  model: &f.model, into: &f.turns)
+            files[url.path] = f
+            changed += 1
+        }
+        if full {
+            hot = []
+            for root in roots {
+                guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
+                for dir in dirs {
+                    let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+                    visit(transcript, conversationId: dir.lastPathComponent)
+                }
+            }
+            files = files.filter { present.contains($0.key) }
+        } else {
+            for path in hot {
+                let url = URL(fileURLWithPath: path)
+                let convId = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+                visit(url, conversationId: convId)
+            }
+            // Cheap new-conversation discovery: only check brain folders modified in the last two hours.
+            for root in roots {
+                guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+                for dir in dirs {
+                    let mtime = (try? dir.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                    guard mtime >= hotCutoff else { continue }
+                    let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
+                    if !hot.contains(transcript.path) { visit(transcript, conversationId: dir.lastPathComponent) }
+                }
+            }
+        }
+        return (changed, newest)
+    }
+
+    /// Strips Antigravity reasoning-effort suffixes (`-xhigh`, `-high`, `-tiered-high`, etc.) so efforts
+    /// roll up under their base model id and match LiteLLM pricing keys.
+    static func normalizeAntigravityModel(_ model: String) -> String {
+        model.replacingOccurrences(of: #"-(?:tiered-)?(?:none|low|medium|high|xhigh|max)$"#, with: "", options: .regularExpression)
+    }
+
+    /// Appends one turn per PLANNER_RESPONSE or CHECKPOINT step with tokens from `offset`.
+    /// `input_tokens` and `cache_read_tokens` are disjoint in Antigravity transcripts; CHECKPOINT steps
+    /// omit `model` and inherit the conversation's last model.
+    static func parseAntigravityTranscript(_ path: String, from offset: UInt64 = 0, conversationId: String,
+                                           model: inout String, into turns: inout [CodexTurn]) -> UInt64 {
+        scanLines(path, from: offset) { line in
+            guard contains(line, antigravityNeedle),
+                  let o = try? JSONSerialization.jsonObject(with: data(line)) as? [String: Any],
+                  let type = o.string("type"), type == "PLANNER_RESPONSE" || type == "CHECKPOINT",
+                  let date = ISO.parse(o.string("created_at")) else { return }
+            if let raw = o.string("model"), !raw.isEmpty { model = normalizeAntigravityModel(raw) }
+            let agg = Agg(input: o.int("input_tokens"), output: o.int("output_tokens"),
+                          cacheWrite5m: o.int("cache_write_tokens"), cacheRead: o.int("cache_read_tokens"), calls: 1)
+            guard agg.total > 0 else { return }
+            let key = "\(conversationId):\(o.int("step_index"))"
+            turns.append(CodexTurn(key: key, hour: Int(date.timeIntervalSince1970 / 3600), model: model, agg: agg))
+        }
+    }
+
+    private func antigravityHours() -> [Int: [String: Agg]] { Self.bucket(antigravityFiles.values.flatMap(\.turns)) }
+
     /// Hour and model buckets from turns, counting each key once (forked or resumed sessions repeat turns).
     static func bucket(_ turns: some Sequence<CodexTurn>) -> [Int: [String: Agg]] {
         var seen = Set<String>()
@@ -784,6 +918,7 @@ final class Ledger {
         state = s
         grokFiles = s.grok ?? [:]
         codexFiles = s.codex ?? [:]
+        antigravityFiles = s.antigravity ?? [:]
         opencodeTurns = s.opencode ?? [:]
         opencodeUpdated = s.opencodeUpdated ?? 0
         opencodeHours = Self.bucket(opencodeTurns.values)
@@ -792,6 +927,7 @@ final class Ledger {
     private func saveCache() {
         state.grok = grokFiles
         state.codex = codexFiles
+        state.antigravity = antigravityFiles
         state.opencode = opencodeTurns
         state.opencodeUpdated = opencodeUpdated
         guard let data = try? JSONEncoder().encode(state) else { return }

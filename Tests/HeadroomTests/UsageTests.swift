@@ -5,7 +5,8 @@ import Testing
 struct UsageTests {
     @Test(arguments: [
         ("claude-opus-5-5", "Opus"), ("claude-fable-5-1", "Fable"), ("claude-sonnet-5", "Sonnet"),
-        ("claude-haiku-4-5-20251001", "Haiku"), ("grok-4.6-build", "Grok"), ("gpt-6-luna", "GPT"), ("some-other-model", "some-other-model"),
+        ("claude-haiku-4-5-20251001", "Haiku"), ("grok-4.6-build", "Grok"), ("gpt-6-luna", "GPT"),
+        ("gemini-4-neon", "Gemini"), ("some-other-model", "some-other-model"),
     ])
     func modelFamilies(_ model: String, _ family: String) {
         #expect(modelFamily(model) == family)
@@ -51,6 +52,15 @@ struct UsageTests {
 
         #expect(UsageSummary.combine(nil, grok)?.today.tokens == 300)
         #expect(UsageSummary.combine(nil, nil) == nil)
+
+        // Overlapping model id and (day, family) bar merge cleanly without duplicate IDs.
+        var agy = UsageSummary()
+        agy.today = Totals(tokens: 50, cost: 0.5)
+        agy.models = [ModelRow(model: "claude-opus-5-5", tokens: 50, cost: 0.5)]
+        agy.bars = [DayBar(day: day, family: "Opus", tokens: 50, cost: 0.5)]
+        let merged = try #require(UsageSummary.combine(claude, agy))
+        #expect(merged.models.count == 1 && merged.models[0].tokens == 150 && merged.models[0].cost == 1.5)
+        #expect(merged.bars.count == 1 && merged.bars[0].tokens == 150 && merged.bars[0].cost == 1.5)
     }
 }
 

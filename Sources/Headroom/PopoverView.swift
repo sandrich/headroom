@@ -728,7 +728,8 @@ struct UsageCard: View {
         let claude = (store.claudeUsage?.month.tokens ?? 0) > 0 || store.claudeHasAccounts ? store.claudeUsage : nil
         let opencode = (store.opencodeUsage?.month.tokens ?? 0) > 0 ? store.opencodeUsage : nil
         let codex = (store.codexUsage?.month.tokens ?? 0) > 0 ? store.codexUsage : nil
-        let combined = [grok, bedrock, opencode, codex].reduce(claude, UsageSummary.combine)
+        let antigravity = (store.antigravityUsage?.month.tokens ?? 0) > 0 ? store.antigravityUsage : nil
+        let combined = [grok, bedrock, opencode, codex, antigravity].reduce(claude, UsageSummary.combine)
         VStack(alignment: .leading, spacing: 10) {
             CardHeader(title: "Token usage", icon: "chart.bar.xaxis", tint: .claude)
             HStack(spacing: 6) {
@@ -742,6 +743,7 @@ struct UsageCard: View {
                 if bedrock != nil { ProviderRow(name: "Bedrock", color: .bedrock, summary: bedrock) }
                 if opencode != nil { ProviderRow(name: "OpenCode", color: .opencode, summary: opencode) }
                 if codex != nil { ProviderRow(name: "Codex", color: .codex, summary: codex) }
+                if antigravity != nil { ProviderRow(name: "Antigravity", color: .antigravity, summary: antigravity) }
             }
             if let w = store.claudeUsage?.window {
                 HStack {
@@ -782,7 +784,7 @@ struct ProviderRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Circle().fill(color).frame(width: 6, height: 6)
-            Text(name).lineLimit(1).minimumScaleFactor(0.8).frame(width: 46, alignment: .leading)
+            Text(name).lineLimit(1).minimumScaleFactor(0.75).frame(width: 50, alignment: .leading)
             ForEach([summary?.today, summary?.week, summary?.month].indices, id: \.self) { i in
                 let t = [summary?.today, summary?.week, summary?.month][i]
                 Text(t.map { "\(Fmt.tokens($0.tokens)) \(Fmt.usd($0.cost))" } ?? "--")

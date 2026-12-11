@@ -68,6 +68,7 @@ enum Palette {
         case "Grok": return Color(nsColor: grok)
         case "GLM": return Color(nsColor: opencode)
         case "GPT": return Color(nsColor: codex)
+        case "Gemini": return Color(nsColor: antigravity)
         default:
             // Anything else (Grok models, older ids) gets a distinct color by position.
             let others: [NSColor] = [.systemTeal, .systemPink, .systemYellow, .systemIndigo]
@@ -111,6 +112,7 @@ final class Store: ObservableObject {
     @Published var antigravityAvailable = false
     @Published var antigravityLimits: AntigravityLimits?
     @Published var antigravityError: String?
+    @Published var antigravityUsage: UsageSummary?
     /// Account-wide Bedrock usage from CloudWatch, and the subset Claude Code logged locally.
     @Published var bedrockCloud: BedrockUsage?
     @Published var bedrockCloudUsage: UsageSummary?

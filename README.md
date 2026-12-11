@@ -99,6 +99,7 @@ Everything is sampled locally and cheaply. Steady-state cost is around 1% of one
 | Codex limits | The usage endpoint Codex itself uses (`chatgpt.com/backend-api/wham/usage`), with the ChatGPT token from `~/.codex/auth.json`, written by the Codex CLI or the ChatGPT desktop app. Headroom never refreshes or writes it. |
 | Codex tokens | `token_usage_record` lines in `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex/archived_sessions`, deduplicated by response id |
 | Antigravity limits | `agy usage --json` (refreshed every 3 minutes in the background and on opening the dashboard; auth stays inside `agy`) |
+| Antigravity tokens | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` (tailed incrementally by byte offset, reasoning-effort suffixes rolled up to the base model id) |
 | Bedrock (Claude Code) | Claude Code and Cowork transcripts whose message ids start with `msg_bdrk_`, kept apart from subscription usage |
 | Bedrock (account-wide) | `aws cloudwatch get-metric-data` with a `SEARCH` over the `AWS/Bedrock` token and invocation metrics for every Claude model id, hourly sums for 30 days, refreshed every 30 minutes and cached per region. Credentials stay with the AWS CLI (SSO, `credential_process` and so on all work). When CloudWatch has data it replaces the local Bedrock figures, since it already includes them. |
 | Updates | [Sparkle](https://sparkle-project.org), reading `appcast.xml` from the latest GitHub release; updates are verified against the EdDSA public key in `Info.plist` |
