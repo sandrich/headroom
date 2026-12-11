@@ -32,7 +32,7 @@ struct NetworkTests {
         Safari.abc,1,2,
         """
         let r = ConsumerSampler.parseNettop(csv)
-        #expect(r == [577: 30084, 584: 22108999 + 3656240, 1234: 150, 99: 10])
+        #expect(r == [577: 30084, 584: 25_765_239, 1234: 150, 99: 10])
     }
 
     @Test func parsesNettopWithoutTrailingComma() {
