@@ -580,19 +580,20 @@ struct LimitsCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if store.claudeAvailable {
+            if store.claudeHasAccounts {
                 CardHeader(title: "Claude Code", icon: "sparkle", tint: .claude, trailing: store.claudeLimits?.plan,
                            badges: store.claudeExtra.enumerated().map { i, l in
-                               ([l.account, l.plan].compactMap { $0 }.joined(separator: " · "), tint(i + (store.claudeLimits == nil ? 0 : 1)))
+                               ([l.account, l.plan].compactMap { $0 }.joined(separator: " · "), tint(i + 1))
                            })
-                // A failing default login still leaves the extra accounts' bars.
+                // A failing or missing default login still leaves the extra accounts' bars in their stable colors.
+                let offset = store.claudeLimits == nil ? 1 : 0
                 let accounts = [store.claudeLimits].compactMap { $0 } + store.claudeExtra
                 if !accounts.isEmpty {
                     let rows = limitRows(accounts)
                     ForEach(rows.indices, id: \.self) { r in
-                        LimitRow(bars: rows[r].map { ($0.entry, tint($0.account)) })
+                        LimitRow(bars: rows[r].map { ($0.entry, tint($0.account + offset)) })
                     }
-                    let spend = spendBars(accounts)
+                    let spend = spendBars(accounts, offset: offset)
                     if !spend.isEmpty { LimitRow(bars: spend) }
                 } else {
                     Text(store.claudeError ?? "Loading limits...").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -603,7 +604,7 @@ struct LimitsCard: View {
                     Text("Default login: \(err)").font(.system(size: 10)).foregroundStyle(.orange)
                 }
             }
-            if store.claudeAvailable && store.grokAvailable {
+            if store.claudeHasAccounts && store.grokAvailable {
                 Divider().opacity(0.5)
             }
             if store.grokAvailable {
@@ -622,7 +623,7 @@ struct LimitsCard: View {
                 }
             }
             if store.codexAvailable {
-                if store.claudeAvailable || store.grokAvailable { Divider().opacity(0.5) }
+                if store.claudeHasAccounts || store.grokAvailable { Divider().opacity(0.5) }
                 CardHeader(title: "Codex", icon: "chevron.left.forwardslash.chevron.right", tint: .codex, trailing: store.codexLimits?.plan)
                 if let l = store.codexLimits {
                     ForEach(l.all) { LimitRow(entry: $0, tint: .codex) }
@@ -636,10 +637,10 @@ struct LimitsCard: View {
                 }
             }
             if store.bedrockAvailable {
-                if store.claudeAvailable || store.grokAvailable || store.codexAvailable { Divider().opacity(0.5) }
+                if store.claudeHasAccounts || store.grokAvailable || store.codexAvailable { Divider().opacity(0.5) }
                 BedrockSection(store: store)
             }
-            if !store.claudeAvailable && !store.grokAvailable && !store.codexAvailable && !store.bedrockAvailable {
+            if !store.claudeHasAccounts && !store.grokAvailable && !store.codexAvailable && !store.bedrockAvailable {
                 Text("No Claude Code, Grok, Codex or AWS Bedrock account found").font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
@@ -648,8 +649,8 @@ struct LimitsCard: View {
     }
 
     /// LimitRow shows only the first entry's note, so with several accounts it carries every account's amounts.
-    private func spendBars(_ accounts: [ClaudeLimits]) -> [(entry: LimitEntry, tint: Color)] {
-        var bars: [(entry: LimitEntry, tint: Color)] = accounts.enumerated().compactMap { i, a in a.spend.map { ($0, tint(i)) } }
+    private func spendBars(_ accounts: [ClaudeLimits], offset: Int) -> [(entry: LimitEntry, tint: Color)] {
+        var bars: [(entry: LimitEntry, tint: Color)] = accounts.enumerated().compactMap { i, a in a.spend.map { ($0, tint(i + offset)) } }
         if bars.count > 1 { bars[0].entry.note = bars.compactMap(\.entry.note).joined(separator: " · ") }
         return bars
     }
@@ -704,7 +705,7 @@ struct UsageCard: View {
         let grok = store.grokAvailable ? store.grokUsage : nil
         let bedrock = store.bedrockUsage
         // Setups without a Claude subscription (Bedrock, Codex or Grok only) would show an empty Claude row.
-        let claude = (store.claudeUsage?.month.tokens ?? 0) > 0 || store.claudeAvailable ? store.claudeUsage : nil
+        let claude = (store.claudeUsage?.month.tokens ?? 0) > 0 || store.claudeHasAccounts ? store.claudeUsage : nil
         let opencode = (store.opencodeUsage?.month.tokens ?? 0) > 0 ? store.opencodeUsage : nil
         let codex = (store.codexUsage?.month.tokens ?? 0) > 0 ? store.codexUsage : nil
         let combined = [grok, bedrock, opencode, codex].reduce(claude, UsageSummary.combine)

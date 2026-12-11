@@ -186,15 +186,16 @@ final class ClaudeLimitsClient {
         return result
     }
 
-    /// A spend limit in either response shape. Amounts are in major units.
+    /// A spend limit normalized to major currency units.
     private struct RawSpend {
-        var spent: Double?, limit: Double?, percent: Double?, currency: String?, enabled = false
+        var spent: Double?, limit: Double?, percent: Double?, currency: String?, enabled = true
     }
 
-    /// Extra usage credits, from `spend` or the older `extra_usage`. Shown only when there is a limit above zero.
+    /// Extra usage credits, from `spend` (v2) or `extra_usage` (v1). Shown only when there is a limit above zero.
     static func parseSpend(_ json: [String: Any]) -> LimitEntry? {
-        guard let raw = json.dict("spend").map(rawSpend) ?? json.dict("extra_usage").map(rawExtraUsage),
-              let limit = raw.limit, limit > 0,
+        let candidates = [json.dict("spend").map(rawSpend), json.dict("extra_usage").map(rawExtraUsage)].compactMap { $0 }
+        guard let raw = candidates.first(where: { ($0.limit ?? 0) > 0 && ($0.spent != nil || $0.percent != nil) }),
+              let limit = raw.limit,
               let percent = raw.spent.map({ $0 / limit * 100 }) ?? raw.percent else { return nil }
         let code = raw.currency.flatMap { $0.isEmpty ? nil : $0 } ?? "USD"
         func money(_ v: Double) -> String { Fmt.money(v, currency: code) }
@@ -203,24 +204,23 @@ final class ClaudeLimitsClient {
         return LimitEntry(id: "spend", name: "Usage credits", percent: min(100, max(0, percent)), note: note)
     }
 
-    /// `spend`: each amount is a plain number or {amount_minor, exponent, currency}.
+    /// `spend`: minor-unit money objects `{amount_minor, exponent, currency}`.
     private static func rawSpend(_ s: [String: Any]) -> RawSpend {
-        func amount(_ v: Any?) -> (value: Double, currency: String?)? {
-            if let n = v as? NSNumber { return (n.doubleValue, nil) }
-            guard let d = v as? [String: Any], let minor = d.double("amount_minor") else { return nil }
-            return (minor / pow(10, d.double("exponent") ?? 2), d.string("currency"))
+        func money(_ key: String) -> (value: Double, currency: String?)? {
+            guard let d = s.dict(key), let minor = d.double("amount_minor") else { return nil }
+            let exp = max(0, d.double("exponent") ?? 2)
+            return (minor / pow(10, exp), d.string("currency")?.trimmingCharacters(in: .whitespaces))
         }
-        let used = amount(s["used"]), limit = amount(s["limit"]) ?? amount(s.dict("cap")?["money"])
-        return RawSpend(spent: used?.value, limit: limit?.value, percent: s.double("percent"),
-                        currency: used?.currency ?? limit?.currency, enabled: s["enabled"] as? Bool ?? false)
+        let used = money("used"), limit = money("limit")
+        return RawSpend(spent: used?.value, limit: limit?.value, percent: nil,
+                        currency: used?.currency ?? limit?.currency, enabled: s["enabled"] as? Bool ?? true)
     }
 
-    /// `extra_usage`: integers in minor units.
+    /// `extra_usage`: amounts in cents (minor units).
     private static func rawExtraUsage(_ e: [String: Any]) -> RawSpend {
-        let scale = pow(10, e.double("decimal_places") ?? 2)
-        return RawSpend(spent: e.double("used_credits").map { $0 / scale }, limit: e.double("monthly_limit").map { $0 / scale },
-                        percent: e.double("utilization"), currency: e.string("currency")?.trimmingCharacters(in: .whitespaces),
-                        enabled: e["is_enabled"] as? Bool ?? false)
+        RawSpend(spent: e.double("used_credits").map { $0 / 100 }, limit: e.double("monthly_limit").map { $0 / 100 },
+                 percent: e.double("utilization"), currency: e.string("currency")?.trimmingCharacters(in: .whitespaces),
+                 enabled: e["is_enabled"] as? Bool ?? true)
     }
 }
 
@@ -353,7 +353,7 @@ final class CodexClient {
     static func parseCredits(_ json: [String: Any]) -> String? {
         guard let c = json.dict("credits"), c["has_credits"] as? Bool == true, c["unlimited"] as? Bool != true else { return nil }
         guard let balance = c.double("balance") ?? c.string("balance").flatMap(Double.init) else { return nil }
-        return "\(balance.rounded() == balance ? String(Int(balance)) : String(format: "%.2f", balance)) credits left"
+        return "\(balance.rounded() == balance ? String(format: "%.0f", balance) : String(format: "%.2f", balance)) credits left"
     }
 
     /// Paid plans have a 5h and a weekly window, the free plan a single 30-day one.

@@ -125,6 +125,8 @@ final class Store: ObservableObject {
 
     private var seq = 0
 
+    /// True when either the default Claude login or any extra CLAUDE_CONFIG_DIR account should appear in the dashboard.
+    var claudeHasAccounts: Bool { claudeAvailable || !claudeExtra.isEmpty }
     /// CloudWatch covers every Bedrock caller in the account, so it replaces the local logs whenever it has data.
     var bedrockFromCloudWatch: Bool { (bedrockCloudUsage?.month.tokens ?? 0) > 0 }
     var bedrockUsage: UsageSummary? {

@@ -166,6 +166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 } catch ClientError.notConfigured {
                     store.claudeAvailable = false
                     store.claudeLimits = nil
+                    store.claudeError = nil
                 } catch {
                     store.claudeAvailable = true
                     store.claudeError = error.localizedDescription
@@ -185,7 +186,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     }
                 }
                 store.claudeExtra = extra
-                if !extra.isEmpty { store.claudeAvailable = true }
                 redraw()
             }
         }

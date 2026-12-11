@@ -18,4 +18,11 @@ struct ClaudeAccountsTests {
         #expect(rows[1].map(\.entry.percent) == [28, 40])
         #expect(rows[3].map(\.account) == [1])
     }
+
+    @Test func extraAccountsShowDashboardWithoutDefaultLogin() {
+        let store = Store()
+        #expect(!store.claudeAvailable && !store.claudeHasAccounts)
+        store.claudeExtra = [ClaudeLimits(all: [], fetchedAt: Date(), account: "Work")]
+        #expect(!store.claudeAvailable && store.claudeHasAccounts)
+    }
 }
