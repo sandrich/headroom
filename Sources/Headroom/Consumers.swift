@@ -38,6 +38,8 @@ final class ConsumerSampler {
     private var netTop: [Consumer] = []
     private var netBusy = false
     private var netGeneration = 0
+    /// Called on the main thread when an async nettop run finishes with new rates.
+    var onNetworkUpdate: (([Consumer]) -> Void)?
 
     func reset() {
         previous = nil
@@ -141,8 +143,10 @@ final class ConsumerSampler {
                     totals[self.name(pid), default: 0] += Double(b - old) / secs
                 }
                 // An idle network has no rows; say so instead of leaving "Sampling..." up.
-                self.netTop = totals.isEmpty ? [Consumer(name: "No traffic", value: 0, label: "")]
+                let top = totals.isEmpty ? [Consumer(name: "No traffic", value: 0, label: "")]
                     : self.ranked(totals, limit, label: Fmt.rate)
+                self.netTop = top
+                self.onNetworkUpdate?(top)
             }
         }
     }

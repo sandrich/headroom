@@ -33,11 +33,11 @@ enum StatusRenderer {
         if Prefs.bool(Prefs.showMem) {
             add(.memory, metric(symbol: "memorychip", fallback: "MEM", tint: Palette.mem, value: store.memory?.percent, history: nil))
         }
-        if Prefs.bool(Prefs.showNet) {
-            add(.network, network(store.net))
-        }
         if Prefs.bool(Prefs.showBattery), let b = store.battery {
             add(.battery, battery(b))
+        }
+        if Prefs.bool(Prefs.showNet) {
+            add(.network, network(store.net))
         }
         if Prefs.bool(Prefs.showClaude), store.claudeAvailable {
             let l = store.claudeLimits

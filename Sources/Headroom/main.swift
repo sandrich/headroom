@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var claudeBackoffUntil = Date.distantPast
     private var bedrockBusy = false
     private var currentInterval = 0.0
+    private var showingNet = false
     private var snapshotDir: URL?
     private var hover: HoverController?
     private lazy var updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: self)
@@ -50,14 +51,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             snapshotDir = URL(fileURLWithPath: CommandLine.arguments[i + 1])
         }
 
+        showingNet = Prefs.bool(Prefs.showNet)
         startSampling()
         sample()
+        // Establish the daily-totals baseline even when live network sampling is off.
+        if !sampleNetworkLive { syncNetworkTotals() }
         refreshLimits(all: true)
         refreshUsage()
         refreshBedrock()
         if snapshotDir == nil { updater.startUpdater() }
         timers = [
-            Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refreshLimits() },
+            Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.refreshLimits()
+                if !self.sampleNetworkLive { self.syncNetworkTotals() }
+            },
             Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.refreshUsage() },
             // CloudWatch bills per metric requested, so poll gently (about $0.30 a month per region).
             Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { [weak self] _ in self?.refreshBedrock() },
@@ -70,13 +78,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             if Prefs.sampleInterval != currentInterval { startSampling() }
+            let nowShowingNet = Prefs.bool(Prefs.showNet)
+            if nowShowingNet && !showingNet && !popover.isShown {
+                syncNetworkTotals()
+            } else if !nowShowingNet && showingNet && !popover.isShown {
+                store.net = nil
+            }
+            showingNet = nowShowingNet
             syncAwake()
             redraw()
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refreshLimits()
-            self?.refreshUsage()
-            self?.refreshBedrock()
+            guard let self else { return }
+            if !self.sampleNetworkLive { self.syncNetworkTotals() }
+            self.refreshLimits()
+            self.refreshUsage()
+            self.refreshBedrock()
         }
     }
 
@@ -96,8 +113,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         sampleTimer = t
     }
 
+    /// High-frequency network sampling only runs while the menu bar item or dashboard needs it.
+    private var sampleNetworkLive: Bool {
+        Prefs.bool(Prefs.showNet) || popover.isShown || snapshotDir != nil
+    }
+
     private func sample() {
-        store.record(cpu: sampler.cpu(), gpu: sampler.gpu(), memory: sampler.memory(), network: sampler.network())
+        let net = sampleNetworkLive ? sampler.network() : nil
+        store.record(cpu: sampler.cpu(), gpu: sampler.gpu(), memory: sampler.memory(), network: net)
         // Battery changes slowly and reading the smart battery registry is the costliest probe.
         if tick % max(1, Int(5 / currentInterval)) == 0 { store.battery = sampler.battery() }
         // The interface name and address are only shown in the dashboard.
@@ -105,6 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         tick += 1
         syncAwake()
         redraw()
+    }
+
+    private func syncNetworkTotals() {
+        let totals = sampler.syncNetworkTotals()
+        if store.netTotals != totals { store.netTotals = totals }
     }
 
     private func refreshNetInterface() {
@@ -294,6 +322,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         hover?.hide()
         refreshNetInterface()
+        if !Prefs.bool(Prefs.showNet) {
+            // Fold hidden traffic into totals and prime the baseline so the first live tick is a 1-tick rate.
+            syncNetworkTotals()
+        }
         let view = PopoverView(store: store, actions: PopoverActions(
             refresh: { [weak self] in
                 self?.refreshLimits(force: true)
@@ -317,6 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         // Drop the SwiftUI tree so nothing renders while the popover is hidden.
         popover.contentViewController = nil
+        if !Prefs.bool(Prefs.showNet) { store.net = nil }
     }
 }
 

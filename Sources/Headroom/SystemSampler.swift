@@ -50,6 +50,13 @@ struct BatterySample {
     var temperature: Double?
 }
 
+/// Cumulative bytes moved since `since` (midnight, or launch on the first day).
+struct NetTotals: Equatable {
+    var down: UInt64
+    var up: UInt64
+    var since: Date
+}
+
 /// Download and upload rates in bytes per second, and bytes moved since `since` (midnight, or launch on the first day).
 struct NetSample {
     var down: Double
@@ -200,6 +207,26 @@ final class SystemSampler {
         defer { prevNet = (now, counters) }
         guard let prev = prevNet, now > prev.time else { return nil }
         let d = Self.netDelta(from: prev.counters, to: counters)
+        accumulateNetwork(d)
+        let secs = now - prev.time
+        return NetSample(down: Double(d.rx) / secs, up: Double(d.tx) / secs, totalDown: netTotal.rx, totalUp: netTotal.tx,
+                         since: netSince)
+    }
+
+    /// Folds bytes moved since the last reading into the daily totals and refreshes the baseline,
+    /// without computing a rate (used on a slow cadence while hidden and right before live sampling resumes).
+    @discardableResult
+    func syncNetworkTotals() -> NetTotals? {
+        guard let counters = Self.interfaceCounters() else { return nil }
+        let now = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1e9
+        defer { prevNet = (now, counters) }
+        if let prev = prevNet, now > prev.time {
+            accumulateNetwork(Self.netDelta(from: prev.counters, to: counters))
+        }
+        return NetTotals(down: netTotal.rx, up: netTotal.tx, since: netSince)
+    }
+
+    private func accumulateNetwork(_ d: NetCounter) {
         // Any change of calendar day resets, also backwards after a time zone change.
         if !Calendar.current.isDate(netSince, inSameDayAs: Date()) {
             netTotal = NetCounter(rx: 0, tx: 0)
@@ -207,9 +234,6 @@ final class SystemSampler {
         }
         netTotal.rx &+= d.rx
         netTotal.tx &+= d.tx
-        let secs = now - prev.time
-        return NetSample(down: Double(d.rx) / secs, up: Double(d.tx) / secs, totalDown: netTotal.rx, totalUp: netTotal.tx,
-                         since: netSince)
     }
 
     /// Bytes moved per interface between two readings. A counter that went down (interface reset, wake) counts as 0.

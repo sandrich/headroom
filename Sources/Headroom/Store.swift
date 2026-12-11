@@ -86,6 +86,7 @@ final class Store: ObservableObject {
     @Published var memHistory: [Point] = []
     @Published var battery: BatterySample?
     @Published var net: NetSample?
+    @Published var netTotals: NetTotals?
     @Published var netDownHistory: [Point] = []
     @Published var netUpHistory: [Point] = []
     @Published var netInterface: NetInterface?
@@ -140,6 +141,7 @@ final class Store: ObservableObject {
         if let m { memory = m; append(&memHistory, Point(id: seq, t: now, v: m.percent)) }
         if let n {
             net = n
+            netTotals = NetTotals(down: n.totalDown, up: n.totalUp, since: n.since)
             append(&netDownHistory, Point(id: seq, t: now, v: n.down))
             append(&netUpHistory, Point(id: seq, t: now, v: n.up))
         }

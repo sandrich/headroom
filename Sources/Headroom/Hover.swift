@@ -87,6 +87,11 @@ final class HoverController: NSResponder {
         log("show \(kind)")
         model.kind = kind
         sampler.reset()
+        sampler.onNetworkUpdate = { [weak self] rows in
+            guard let self, self.current == .network, let panel = self.panel else { return }
+            self.model.consumers = rows
+            self.position(panel, for: .network)
+        }
         model.consumers = sampler.top(kind)
         let panel = self.panel ?? makePanel()
         self.panel = panel
@@ -218,11 +223,13 @@ struct ConsumerRows: View {
                         Text(c.label).monospacedDigit().foregroundStyle(.secondary)
                     }
                     .font(.system(size: 11))
-                    GeometryReader { g in
-                        Capsule().fill(Color.primary.opacity(0.35))
-                            .frame(width: max(2, g.size.width * c.value / max(maxValue, 0.0001)))
+                    if c.value > 0 {
+                        GeometryReader { g in
+                            Capsule().fill(Color.primary.opacity(0.35))
+                                .frame(width: max(2, g.size.width * c.value / max(maxValue, 0.0001)))
+                        }
+                        .frame(height: 2)
                     }
-                    .frame(height: 2)
                 }
             }
         }
@@ -238,6 +245,10 @@ final class LiveConsumers: ObservableObject {
     func start(_ kind: SegmentKind) {
         stop()
         sampler.reset()
+        sampler.onNetworkUpdate = { [weak self] rows in
+            guard let self, self.timer != nil else { return }
+            self.consumers = rows
+        }
         consumers = sampler.top(kind)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, self.timer != nil else { return }

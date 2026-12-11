@@ -97,26 +97,14 @@ struct CardHeader: View {
     }
 }
 
-extension View {
-    /// The slot right of a card title. Its content sits at the bottom of a fixed 27 pt height, and the title's baseline
-    /// is pinned 5 pt above that bottom, where a 22 pt number has its baseline. So the title stays put whatever the slot
-    /// shows: a big number scaled down to fit, or two smaller lines.
-    func numberSlot() -> some View {
-        frame(height: 27, alignment: .bottom)
-            .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 5 }
-            .layoutPriority(1)
-    }
-}
-
 struct BigNumber: View {
     let text: String
     var color: Color = .primary
     var body: some View {
         // Laid out before the card title and scaled down only when "BATTERY 100%" would not fit.
         Text(text).font(.system(size: 22, weight: .semibold, design: .rounded)).monospacedDigit()
-            .lineLimit(1).minimumScaleFactor(0.75)
+            .lineLimit(1).minimumScaleFactor(0.75).layoutPriority(1)
             .foregroundStyle(color).contentTransition(.numericText())
-            .numberSlot()
     }
 }
 
@@ -386,6 +374,7 @@ struct SystemGrid: View {
             }
             GridRow {
                 NetworkCard(store: store)
+                    .gridCellColumns(2)
                     .topConsumersOnHover(.network, title: "TOP NETWORK")
             }
         }
@@ -428,42 +417,46 @@ struct MetricCard<Extra: View>: View {
     }
 }
 
-/// Download and upload on one chart, scaled to the busier of the two over the visible window.
+/// Download and upload on one full-width chart, scaled to the busier of the two over the visible window.
 struct NetworkCard: View {
     @ObservedObject var store: Store
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 CardHeader(title: "Network", icon: "network", tint: .netDown)
-                // Upload over download, right-aligned where the other cards show their percentage.
-                VStack(alignment: .trailing, spacing: 0) {
-                    speed("arrow.up", store.net?.up, .netUp)
+                HStack(spacing: 10) {
                     speed("arrow.down", store.net?.down, .netDown)
+                    speed("arrow.up", store.net?.up, .netUp)
                 }
-                .numberSlot()
+                .layoutPriority(1)
             }
             LiveChart(series: [(store.netDownHistory, .netDown), (store.netUpHistory, .netUp)], minTop: 10_240)
-                .frame(height: 42)
-            Text(interface).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-            Text(store.net.map { "\(totalsLabel($0.since)) \u{2193} \(Fmt.bytes(Double($0.totalDown)))  \u{2191} \(Fmt.bytes(Double($0.totalUp)))" } ?? " ")
-                .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                .frame(height: 32)
+            HStack(spacing: 8) {
+                Text(interface).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                Text(totals.map { "\(totalsLabel($0.since)) \u{2193} \(Fmt.bytes(Double($0.down)))  \u{2191} \(Fmt.bytes(Double($0.up)))" } ?? " ")
+                    .monospacedDigit().lineLimit(1)
+            }
+            .font(.system(size: 10)).foregroundStyle(.secondary)
         }
         .padding(10)
-        .frame(width: 160, height: 150, alignment: .topLeading)
+        .frame(width: 330, alignment: .topLeading)
         .background(CardBackground())
     }
 
     private func speed(_ icon: String, _ v: Double?, _ tint: Color) -> some View {
-        // A fixed size with no scaling: 10 pt is the largest that fits "888 MB/s" next to the title in a 160 pt card.
-        // Fixed width with the arrow pinned left and the value right-aligned, so neither moves as values change.
-        HStack(spacing: 0) {
-            Image(systemName: icon).font(.system(size: 8, weight: .bold)).foregroundStyle(tint)
-            Spacer(minLength: 1)
-            Text(v.map(Fmt.rate) ?? "--").font(.system(size: 10, weight: .semibold, design: .rounded)).monospacedDigit()
+        HStack(spacing: 3) {
+            Image(systemName: icon).font(.system(size: 9, weight: .bold)).foregroundStyle(tint)
+            Text(v.map(Fmt.rate) ?? "--").font(.system(size: 12, weight: .semibold, design: .rounded)).monospacedDigit()
                 .lineLimit(1).fixedSize()
         }
-        .frame(width: 58)
+        .frame(minWidth: 68, alignment: .trailing)
+    }
+
+    private var totals: NetTotals? {
+        store.net.map { NetTotals(down: $0.totalDown, up: $0.totalUp, since: $0.since) } ?? store.netTotals
     }
 
     /// Totals reset at midnight; on the day Headroom started they count from launch.
