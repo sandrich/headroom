@@ -81,4 +81,27 @@ struct StoreTests {
         #expect(Palette.severity(80, base: .blue) == .systemOrange)
         #expect(Palette.severity(95, base: .blue) == .systemRed)
     }
+
+    @Test func balancesLimitProvidersAcrossColumns() {
+        let store = Store()
+        let empty = LimitsCard.balanceProviders(store)
+        #expect(empty.left.isEmpty && empty.right.isEmpty)
+
+        store.claudeAvailable = true
+        let claudeOnly = LimitsCard.balanceProviders(store)
+        #expect(claudeOnly.left == [.claude] && claudeOnly.right.isEmpty)
+
+        store.claudeLimits = ClaudeLimits(
+            all: [
+                LimitEntry(id: "s", name: "Session (5h)", percent: 10),
+                LimitEntry(id: "w", name: "Weekly", percent: 50),
+                LimitEntry(id: "f", name: "Weekly Fable", percent: 90),
+            ],
+            spend: LimitEntry(id: "spend", name: "Usage credits", percent: 100),
+            fetchedAt: Date()
+        )
+        store.antigravityAvailable = true
+        let both = LimitsCard.balanceProviders(store)
+        #expect(both.left == [.claude] && both.right == [.antigravity])
+    }
 }

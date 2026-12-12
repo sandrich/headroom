@@ -354,7 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // Fold hidden traffic into totals and prime the baseline so the first live tick is a 1-tick rate.
             syncNetworkTotals()
         }
-        let view = PopoverView(store: store, actions: PopoverActions(
+        let actions = PopoverActions(
             refresh: { [weak self] in
                 self?.refreshLimits(force: true)
                 self?.refreshUsage()
@@ -363,9 +363,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             configureBedrock: { [weak self] in self?.configureBedrock() },
             quit: { NSApp.terminate(nil) },
             keepAwake: { [weak self] in self?.setAwake($0) },
-            checkForUpdates: { [weak self] in self?.checkForUpdates() }))
-        let host = NSHostingController(rootView: view)
+            checkForUpdates: { [weak self] in self?.checkForUpdates() })
+        let host = NSHostingController(rootView: PopoverView(store: store, actions: actions))
         host.sizingOptions = .preferredContentSize
+        // If the popover would still exceed the display's usable height, scroll the body and keep the footer pinned.
+        let screenHeight = button.window?.screen?.visibleFrame.height ?? NSScreen.main?.visibleFrame.height ?? 800
+        let maxHeight = screenHeight - 48
+        if host.sizeThatFits(in: NSSize(width: 1000, height: 2000)).height > maxHeight {
+            host.rootView = PopoverView(store: store, actions: actions, maxBodyHeight: max(300, maxHeight - 64))
+        }
         popover.contentViewController = host
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         refreshLimits(all: true)

@@ -40,17 +40,33 @@ func awakeStatus(_ store: Store) -> String {
 struct PopoverView: View {
     @ObservedObject var store: Store
     let actions: PopoverActions
+    /// When set (on short screens), the two columns scroll inside this height while the footer stays pinned.
+    var maxBodyHeight: CGFloat? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(spacing: 12) {
-                    SystemGrid(store: store)
-                    LimitsCard(store: store)
+        let (leftProviders, rightProviders) = LimitsCard.balanceProviders(store)
+        let columns = HStack(alignment: .top, spacing: 12) {
+            VStack(spacing: 12) {
+                SystemGrid(store: store)
+                if !leftProviders.isEmpty || rightProviders.isEmpty {
+                    LimitsCard(store: store, providers: leftProviders)
                 }
-                .frame(width: 330)
-                UsageCard(store: store)
-                    .frame(width: 330)
+            }
+            .frame(width: 330)
+            VStack(spacing: 12) {
+                UsageCard(store: store, expand: rightProviders.isEmpty)
+                if !rightProviders.isEmpty {
+                    LimitsCard(store: store, providers: rightProviders)
+                }
+            }
+            .frame(width: 330)
+        }
+        VStack(alignment: .leading, spacing: 12) {
+            if let maxBodyHeight {
+                ScrollView(.vertical) { columns }
+                    .frame(width: 672, height: maxBodyHeight)
+            } else {
+                columns
             }
             Footer(store: store, actions: actions)
         }
@@ -363,10 +379,10 @@ struct SystemGrid: View {
                     if let m = store.memory {
                         HStack(spacing: 4) {
                             Text("Pressure \(m.pressureName)")
-                            Spacer()
+                            Spacer(minLength: 2)
                             if m.swapUsed > 0 { Text("swap \(Fmt.gb(m.swapUsed))") }
                         }
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
                     }
                 }
                 .topConsumersOnHover(.memory, title: "TOP MEMORY")
@@ -408,12 +424,12 @@ struct MetricCard<Extra: View>: View {
                 CardHeader(title: title, icon: icon, tint: tint)
                 BigNumber(text: Fmt.pct(value))
             }
-            LiveChart(points: history, tint: tint).frame(height: 42)
+            LiveChart(points: history, tint: tint).frame(height: 36)
             Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             extra
         }
         .padding(10)
-        .frame(width: 160, height: 150, alignment: .topLeading)
+        .frame(width: 160, height: 132, alignment: .topLeading)
         .background(CardBackground())
     }
 }
@@ -433,7 +449,7 @@ struct NetworkCard: View {
                 .layoutPriority(1)
             }
             LiveChart(series: [(store.netDownHistory, .netDown), (store.netUpHistory, .netUp)], minTop: 10_240)
-                .frame(height: 32)
+                .frame(height: 28)
             HStack(spacing: 8) {
                 Text(interface).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
@@ -537,7 +553,7 @@ struct BatteryCard: View {
             }
         }
         .padding(10)
-        .frame(width: 160, height: 150, alignment: .topLeading)
+        .frame(width: 160, height: 132, alignment: .topLeading)
         .background(CardBackground())
     }
 
@@ -572,8 +588,13 @@ struct BatteryCard: View {
 
 // MARK: - Limits
 
+enum LimitProvider: Hashable {
+    case claude, grok, codex, antigravity, bedrock
+}
+
 struct LimitsCard: View {
     @ObservedObject var store: Store
+    let providers: [LimitProvider]
 
     /// Extra Claude accounts cycle through colors that stay apart from the Claude orange.
     private static let accountTints: [Color] = [.cpu, .gpu, .mem]
@@ -581,91 +602,127 @@ struct LimitsCard: View {
     private static let agyTints: [Color] = [.antigravity, .gpu, .mem, .codex]
     private func agyTint(_ group: Int) -> Color { Self.agyTints[group % Self.agyTints.count] }
 
+    /// Distributes active limit providers between the left (below SystemGrid) and right (below UsageCard) columns
+    /// so both columns stay roughly equal height and the popover fits on laptop screens.
+    static func balanceProviders(_ store: Store) -> (left: [LimitProvider], right: [LimitProvider]) {
+        var active: [(LimitProvider, CGFloat)] = []
+        if store.claudeHasAccounts {
+            let accounts = [store.claudeLimits].compactMap { $0 } + store.claudeExtra
+            let rows = max(1, limitRows(accounts).count + (accounts.contains { $0.spend != nil } ? 1 : 0))
+            active.append((.claude, 48 + CGFloat(rows) * 40))
+        }
+        if store.grokAvailable { active.append((.grok, 80)) }
+        if store.codexAvailable {
+            let rows = max(1, (store.codexLimits?.all.count ?? 2) + (store.codexLimits?.spend != nil ? 1 : 0))
+            active.append((.codex, 48 + CGFloat(rows) * 40))
+        }
+        if store.antigravityAvailable {
+            let rows = max(1, store.antigravityLimits?.rows().count ?? 2)
+            active.append((.antigravity, 48 + CGFloat(rows) * 40))
+        }
+        if store.bedrockAvailable { active.append((.bedrock, 90)) }
+
+        var leftH: CGFloat = 372
+        var rightH: CGFloat = 490
+        var left: [LimitProvider] = []
+        var right: [LimitProvider] = []
+        for (p, h) in active {
+            if leftH <= rightH {
+                left.append(p)
+                leftH += h + 12
+            } else {
+                right.append(p)
+                rightH += h + 12
+            }
+        }
+        return (left, right)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if store.claudeHasAccounts {
-                CardHeader(title: "Claude Code", icon: "sparkle", tint: .claude, trailing: store.claudeLimits?.plan,
-                           badges: store.claudeExtra.enumerated().map { i, l in
-                               ([l.account, l.plan].compactMap { $0 }.joined(separator: " · "), tint(i + 1))
-                           })
-                // A failing or missing default login still leaves the extra accounts' bars in their stable colors.
-                let offset = store.claudeLimits == nil ? 1 : 0
-                let accounts = [store.claudeLimits].compactMap { $0 } + store.claudeExtra
-                if !accounts.isEmpty {
-                    let rows = limitRows(accounts)
-                    ForEach(rows.indices, id: \.self) { r in
-                        LimitRow(bars: rows[r].map { ($0.entry, tint($0.account + offset)) })
-                    }
-                    let spend = spendBars(accounts, offset: offset)
-                    if !spend.isEmpty { LimitRow(bars: spend) }
-                } else {
-                    Text(store.claudeError ?? "Loading limits...").font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                if let err = store.claudeError, store.claudeLimits != nil {
-                    Text("\(err), showing data from \(Fmt.ago(store.claudeLimits?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
-                } else if let err = store.claudeError, !store.claudeExtra.isEmpty {
-                    Text("Default login: \(err)").font(.system(size: 10)).foregroundStyle(.orange)
-                }
-            }
-            if store.claudeHasAccounts && store.grokAvailable {
-                Divider().opacity(0.5)
-            }
-            if store.grokAvailable {
-                CardHeader(title: "Grok", icon: "bolt.horizontal.circle", tint: .grok,
-                           trailing: store.grokPlan.map { $0.periodName.capitalized + " credits" })
-                if let p = store.grokPlan {
-                    LimitRow(entry: LimitEntry(id: "grok", name: "Credits used", percent: p.percent, resetsAt: p.periodEnd,
-                                               window: window(p),
-                                               note: p.products.count > 1 ? p.products.map { "\($0.name) \(Fmt.pct($0.percent))" }.joined(separator: "  ") : nil),
-                             tint: .grok)
-                } else {
-                    Text(store.grokError ?? "Loading plan...").font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                if let err = store.grokError, store.grokPlan != nil {
-                    Text("\(err), showing data from \(Fmt.ago(store.grokPlan?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
-                }
-            }
-            if store.codexAvailable {
-                if store.claudeHasAccounts || store.grokAvailable { Divider().opacity(0.5) }
-                CardHeader(title: "Codex", icon: "chevron.left.forwardslash.chevron.right", tint: .codex, trailing: store.codexLimits?.plan)
-                if let l = store.codexLimits {
-                    ForEach(l.all) { LimitRow(entry: $0, tint: .codex) }
-                    if let s = l.spend { LimitRow(entry: s, tint: .codex) }
-                    if let c = l.credits { Text(c).font(.system(size: 10)).foregroundStyle(.secondary) }
-                } else {
-                    Text(store.codexError ?? "Loading limits...").font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                if let err = store.codexError, store.codexLimits != nil {
-                    Text("\(err), showing data from \(Fmt.ago(store.codexLimits?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
-                }
-            }
-            if store.antigravityAvailable {
-                if store.claudeHasAccounts || store.grokAvailable || store.codexAvailable { Divider().opacity(0.5) }
-                let groups = store.antigravityLimits?.groups ?? []
-                CardHeader(title: "Antigravity", icon: "atom", tint: .antigravity, trailing: groups.first?.name,
-                           badges: groups.dropFirst().enumerated().map { i, g in (g.name, agyTint(i + 1)) })
-                if let l = store.antigravityLimits {
-                    let rows = l.rows()
-                    ForEach(rows.indices, id: \.self) { r in
-                        LimitRow(bars: rows[r].map { ($0.entry, agyTint($0.group)) })
-                    }
-                } else {
-                    Text(store.antigravityError ?? "Loading limits...").font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                if let err = store.antigravityError, store.antigravityLimits != nil {
-                    Text("\(err), showing data from \(Fmt.ago(store.antigravityLimits?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
-                }
-            }
-            if store.bedrockAvailable {
-                if store.claudeHasAccounts || store.grokAvailable || store.codexAvailable || store.antigravityAvailable { Divider().opacity(0.5) }
-                BedrockSection(store: store)
-            }
-            if !store.claudeHasAccounts && !store.grokAvailable && !store.codexAvailable && !store.antigravityAvailable && !store.bedrockAvailable {
+            if providers.isEmpty {
                 Text("No Claude Code, Grok, Codex, Antigravity or AWS Bedrock account found").font(.system(size: 11)).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(providers.enumerated()), id: \.element) { idx, provider in
+                    if idx > 0 { Divider().opacity(0.5) }
+                    section(provider)
+                }
             }
         }
         .padding(12)
         .background(CardBackground())
+    }
+
+    @ViewBuilder
+    private func section(_ provider: LimitProvider) -> some View {
+        switch provider {
+        case .claude:
+            CardHeader(title: "Claude Code", icon: "sparkle", tint: .claude, trailing: store.claudeLimits?.plan,
+                       badges: store.claudeExtra.enumerated().map { i, l in
+                           ([l.account, l.plan].compactMap { $0 }.joined(separator: " · "), tint(i + 1))
+                       })
+            // A failing or missing default login still leaves the extra accounts' bars in their stable colors.
+            let offset = store.claudeLimits == nil ? 1 : 0
+            let accounts = [store.claudeLimits].compactMap { $0 } + store.claudeExtra
+            if !accounts.isEmpty {
+                let rows = limitRows(accounts)
+                ForEach(rows.indices, id: \.self) { r in
+                    LimitRow(bars: rows[r].map { ($0.entry, tint($0.account + offset)) })
+                }
+                let spend = spendBars(accounts, offset: offset)
+                if !spend.isEmpty { LimitRow(bars: spend) }
+            } else {
+                Text(store.claudeError ?? "Loading limits...").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if let err = store.claudeError, store.claudeLimits != nil {
+                Text("\(err), showing data from \(Fmt.ago(store.claudeLimits?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
+            } else if let err = store.claudeError, !store.claudeExtra.isEmpty {
+                Text("Default login: \(err)").font(.system(size: 10)).foregroundStyle(.orange)
+            }
+        case .grok:
+            CardHeader(title: "Grok", icon: "bolt.horizontal.circle", tint: .grok,
+                       trailing: store.grokPlan.map { $0.periodName.capitalized + " credits" })
+            if let p = store.grokPlan {
+                LimitRow(entry: LimitEntry(id: "grok", name: "Credits used", percent: p.percent, resetsAt: p.periodEnd,
+                                           window: window(p),
+                                           note: p.products.count > 1 ? p.products.map { "\($0.name) \(Fmt.pct($0.percent))" }.joined(separator: "  ") : nil),
+                         tint: .grok)
+            } else {
+                Text(store.grokError ?? "Loading plan...").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if let err = store.grokError, store.grokPlan != nil {
+                Text("\(err), showing data from \(Fmt.ago(store.grokPlan?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
+            }
+        case .codex:
+            CardHeader(title: "Codex", icon: "chevron.left.forwardslash.chevron.right", tint: .codex, trailing: store.codexLimits?.plan)
+            if let l = store.codexLimits {
+                ForEach(l.all) { LimitRow(entry: $0, tint: .codex) }
+                if let s = l.spend { LimitRow(entry: s, tint: .codex) }
+                if let c = l.credits { Text(c).font(.system(size: 10)).foregroundStyle(.secondary) }
+            } else {
+                Text(store.codexError ?? "Loading limits...").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if let err = store.codexError, store.codexLimits != nil {
+                Text("\(err), showing data from \(Fmt.ago(store.codexLimits?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
+            }
+        case .antigravity:
+            let groups = store.antigravityLimits?.groups ?? []
+            CardHeader(title: "Antigravity", icon: "atom", tint: .antigravity, trailing: groups.first?.name,
+                       badges: groups.dropFirst().enumerated().map { i, g in (g.name, agyTint(i + 1)) })
+            if let l = store.antigravityLimits {
+                let rows = l.rows()
+                ForEach(rows.indices, id: \.self) { r in
+                    LimitRow(bars: rows[r].map { ($0.entry, agyTint($0.group)) })
+                }
+            } else {
+                Text(store.antigravityError ?? "Loading limits...").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if let err = store.antigravityError, store.antigravityLimits != nil {
+                Text("\(err), showing data from \(Fmt.ago(store.antigravityLimits?.fetchedAt))").font(.system(size: 10)).foregroundStyle(.orange)
+            }
+        case .bedrock:
+            BedrockSection(store: store)
+        }
     }
 
     /// LimitRow shows only the first entry's note, so with several accounts it carries every account's amounts.
@@ -719,6 +776,7 @@ struct BedrockSection: View {
 
 struct UsageCard: View {
     @ObservedObject var store: Store
+    var expand = true
     @AppStorage("usage.metric") private var metric: DailyMetric = .cost
 
     var body: some View {
@@ -763,14 +821,14 @@ struct UsageCard: View {
                     }
                     .pickerStyle(.segmented).labelsHidden().controlSize(.mini).frame(width: 110)
                 }
-                DailyChart(summary: u, metric: metric, height: 190)
-                ModelList(models: Array(u.models.prefix(8)), families: Array(Set(u.bars.map(\.family))).sorted())
+                DailyChart(summary: u, metric: metric, height: 145)
+                ModelList(models: Array(u.models.prefix(7)), families: Array(Set(u.bars.map(\.family))).sorted())
             } else {
                 Text(store.indexing ?? "Reading usage...").font(.system(size: 11)).foregroundStyle(.secondary)
             }
         }
         .padding(12)
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(maxHeight: expand ? .infinity : nil, alignment: .top)
         .background(CardBackground())
     }
 }
