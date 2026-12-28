@@ -3,7 +3,7 @@ import SQLite3
 
 // MARK: - Aggregates
 
-struct Agg: Codable {
+struct Agg: Codable, Equatable {
     var input = 0
     var output = 0
     var cacheWrite5m = 0
@@ -199,10 +199,10 @@ final class Pricing {
 final class Ledger {
     static let bedrockPrefix = "bedrock/"
 
-    private struct FileMark: Codable { var offset: UInt64 }
+    struct FileMark: Codable, Equatable { var offset: UInt64 }
     /// What has been counted for one message id + request id, per model.
-    private struct Seen: Codable { var hour: Int; var parts: [String: Agg] }
-    private struct State: Codable {
+    struct Seen: Codable, Equatable { var hour: Int; var parts: [String: Agg] }
+    struct State: Codable, Equatable {
         var version = 5
         var files: [String: FileMark] = [:]
         var seen: [String: Seen] = [:]
@@ -214,12 +214,20 @@ final class Ledger {
         var opencodeUpdated: Int64?
         var antigravity: [String: CodexFile]?
     }
-    private struct GrokTurn: Codable { var key: String; var hour: Int; var model: String; var agg: Agg }
-    private struct GrokFile: Codable { var mtime: Date; var turns: [GrokTurn] }
-    struct CodexTurn: Codable { var key: String; var hour: Int; var model: String; var agg: Agg }
-    struct CodexFile: Codable { var offset: UInt64 = 0; var model = "gpt"; var turns: [CodexTurn] = [] }
-    private static let codexNeedles = [Array(#""turn_context""#.utf8), Array(#""token_usage_record""#.utf8)]
-    private static let antigravityNeedle = Array(#""input_tokens":"#.utf8)
+    struct GrokTurn: Codable, Equatable { var key: String; var hour: Int; var model: String; var agg: Agg }
+    struct GrokFile: Codable, Equatable { var mtime: Date; var turns: [GrokTurn] }
+    struct CodexTurn: Codable, Equatable { var key: String; var hour: Int; var model: String; var agg: Agg }
+    struct CodexFile: Codable, Equatable { var offset: UInt64 = 0; var model = "gpt"; var turns: [CodexTurn] = [] }
+    struct ClaudeRecord {
+        var hasId: Bool
+        var key: String
+        var hour: Int
+        var parts: [(model: String, agg: Agg)]
+    }
+    private static let usageNeedle = SIMDNeedle(#""usage":{"#, off1: 4, off2: 8)
+    private static let codexNeedle1 = SIMDNeedle(#""turn_context""#, off1: 6, off2: 12)
+    private static let codexNeedle2 = SIMDNeedle(#""token_usage_record""#, off1: 13, off2: 18)
+    private static let antigravityNeedle = SIMDNeedle(#""input_tokens":"#, off1: 7, off2: 14)
 
     static let retentionDays = 32
 
@@ -249,7 +257,6 @@ final class Ledger {
     private var lastSummaryKey = ""
     private var cachedSummaries: (UsageSummary, UsageSummary, UsageSummary, UsageSummary, UsageSummary, UsageSummary)?
     private let cacheFile = appSupportDir.appendingPathComponent("claude-ledger.json")
-    private let usageNeedle = Array(#""usage":{"#.utf8)
 
     /// Cowork session transcript folders, found on each full scan.
     private var coworkRoots: [URL] = []
@@ -354,13 +361,29 @@ final class Ledger {
 
         hotFiles = hot
         let initial = state.files.isEmpty
-        for (i, (path, size)) in candidates.enumerated() {
-            if initial, i % 25 == 0 { progress("Indexing Claude logs \(i)/\(candidates.count)") }
-            var offset = state.files[path]?.offset ?? 0
-            if size < offset { offset = 0 } // rewritten file; dedupe keys prevent double counting
-            offset = ingestClaudeFile(path, from: offset)
-            state.files[path] = FileMark(offset: offset)
-            dirty = true
+        if candidates.count > 1 {
+            if initial { progress("Indexing \(candidates.count) Claude logs") }
+            let work: [(path: String, offset: UInt64)] = candidates.map { (path, size) in
+                var offset = state.files[path]?.offset ?? 0
+                if size < offset { offset = 0 } // rewritten file; dedupe keys prevent double counting
+                return (path, offset)
+            }
+            let scanned = parMapDynamic(work, chunkSize: 4) { item in
+                Self.scanClaudeFileCompact(item.path, from: item.offset)
+            }
+            for item in scanned {
+                for rec in item.records { foldClaudeRecord(rec) }
+                state.files[item.path] = FileMark(offset: item.offset)
+                dirty = true
+            }
+        } else {
+            for (path, size) in candidates {
+                var offset = state.files[path]?.offset ?? 0
+                if size < offset { offset = 0 }
+                offset = ingestClaudeFile(path, from: offset)
+                state.files[path] = FileMark(offset: offset)
+                dirty = true
+            }
         }
 
         // Forget files that aged out or were removed, and prune old buckets and dedupe keys.
@@ -412,69 +435,219 @@ final class Ledger {
     }
 
     private func ingestClaudeFile(_ path: String, from offset: UInt64) -> UInt64 {
-        Self.scanLines(path, from: offset) { line in
-            if Self.contains(line, usageNeedle) { ingestClaudeLine(Self.data(line)) }
-        }
-    }
-
-    /// Calls `body` with each complete line from `offset` and returns the new offset (just past the last newline).
-    /// The file is memory-mapped, so even multi-hundred-megabyte transcripts are not copied into memory.
-    static func scanLines(_ path: String, from offset: UInt64, _ body: (UnsafeRawBufferPointer) -> Void) -> UInt64 {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped),
-              UInt64(data.count) > offset else { return offset }
-        return data.withUnsafeBytes { raw -> UInt64 in
-            guard let base = raw.baseAddress else { return offset }
-            let n = raw.count
-            var start = Int(offset)
-            while start < n, let nl = memchr(base + start, 0x0A, n - start) {
-                let end = base.distance(to: UnsafeRawPointer(nl))
-                if end > start { autoreleasepool { body(UnsafeRawBufferPointer(start: base + start, count: end - start)) } }
-                start = end + 1
+        var scratch: [UInt8] = []
+        return scanMappedLines(path, from: offset) { base, len in
+            if Self.usageNeedle.contained(in: base, count: len),
+               let rec = Self.parseClaudeLine(base, count: len, scratch: &scratch) {
+                foldClaudeRecord(rec)
             }
-            return UInt64(start)
         }
     }
 
-    /// Cheap prefilter before parsing a line as JSON.
-    static func contains(_ line: UnsafeRawBufferPointer, _ needle: [UInt8]) -> Bool {
-        memmem(line.baseAddress, line.count, needle, needle.count) != nil
+    /// Scans one Claude transcript from `offset` and collapses intra-file streaming duplicates.
+    /// Pure value function so `scanClaude` can run it across cores with zero locking.
+    static func scanClaudeFileCompact(_ path: String, from offset: UInt64) -> (path: String, offset: UInt64, records: [ClaudeRecord]) {
+        var compact: [ClaudeRecord] = []
+        var idxByKey: [String: Int] = [:]
+        var scratch: [UInt8] = []
+        let endOffset = scanMappedLines(path, from: offset) { base, len in
+            guard usageNeedle.contained(in: base, count: len),
+                  let rec = parseClaudeLine(base, count: len, scratch: &scratch) else { return }
+            if !rec.hasId {
+                compact.append(rec)
+            } else if let ci = idxByKey[rec.key] {
+                for p in rec.parts {
+                    var found = false
+                    for i in 0..<compact[ci].parts.count where compact[ci].parts[i].model == p.model {
+                        compact[ci].parts[i].agg = compact[ci].parts[i].agg.maxed(with: p.agg)
+                        found = true
+                        break
+                    }
+                    if !found { compact[ci].parts.append(p) }
+                }
+            } else {
+                idxByKey[rec.key] = compact.count
+                compact.append(rec)
+            }
+        }
+        return (path, endOffset, compact)
     }
 
-    /// The line as Data without copying it out of the mapping; only valid while the file is being scanned.
-    static func data(_ line: UnsafeRawBufferPointer) -> Data {
-        Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: line.baseAddress!), count: line.count, deallocator: .none)
+    /// Zero-copy pull parser for one Claude assistant transcript line (skips `content` in-place).
+    static func parseClaudeLine(_ base: UnsafePointer<UInt8>, count: Int, scratch: inout [UInt8]) -> ClaudeRecord? {
+        var p = JSONPull(base, count: count)
+        guard p.enterObject() else { return nil }
+
+        var sawType = false
+        var tsSpan: ByteSpan?
+        var reqId: String?
+        var hasMsg = false
+        var msgId: String?
+        var model: String?
+        var hasUsage = false
+        var usageAgg = Agg()
+        var subParts: [(model: String, agg: Agg)] = []
+
+        while let k = p.nextKey() {
+            if k.equalsASCII("type") {
+                guard let t = p.readOptRawSpan(), t.equalsASCII("assistant") else { return nil }
+                sawType = true
+            } else if k.equalsASCII("timestamp") {
+                tsSpan = p.readOptRawSpan()
+            } else if k.equalsASCII("requestId") {
+                reqId = p.readOptString(scratch: &scratch)
+            } else if k.equalsASCII("message") {
+                if p.peekByte() == 0x7B && p.enterObject() {
+                    hasMsg = true
+                    while let mk = p.nextKey() {
+                        if mk.equalsASCII("id") {
+                            msgId = p.readOptString(scratch: &scratch)
+                        } else if mk.equalsASCII("model") {
+                            model = p.readOptString(scratch: &scratch)
+                        } else if mk.equalsASCII("usage") {
+                            if p.peekByte() == 0x7B, let u = parseClaudeUsage(&p, scratch: &scratch) {
+                                usageAgg = u.0
+                                subParts = u.1
+                                hasUsage = true
+                            } else {
+                                _ = p.skipValue()
+                            }
+                        } else {
+                            _ = p.skipValue()
+                        }
+                    }
+                } else {
+                    _ = p.skipValue()
+                }
+            } else {
+                _ = p.skipValue()
+            }
+        }
+
+        guard sawType, hasMsg, hasUsage, let ts = tsSpan, let secs = parseISO8601Seconds(ts) else { return nil }
+        let mainModel = model ?? "unknown"
+        if mainModel == "<synthetic>" { return nil }
+        let hour = secs / 3600
+
+        let isBedrock = msgId?.hasPrefix("msg_bdrk_") == true
+        let mainName = isBedrock ? Self.bedrockPrefix + mainModel : mainModel
+
+        let parts: [(model: String, agg: Agg)]
+        if subParts.isEmpty {
+            parts = [(mainName, usageAgg)]
+        } else {
+            var map: [String: Agg] = [mainName: usageAgg]
+            // Sub-calls made inside a turn (e.g. the advisor) are listed as extra iterations with their own
+            // model; the top-level usage only covers the main model's iterations.
+            for sp in subParts where sp.model != mainModel {
+                let name = isBedrock ? Self.bedrockPrefix + sp.model : sp.model
+                map[name, default: Agg(calls: 0)].add(sp.agg)
+            }
+            parts = map.map { ($0.key, $0.value) }
+        }
+
+        // Bedrock and Cowork transcripts often omit the request id; the message id alone is still unique.
+        if let id = msgId {
+            return ClaudeRecord(hasId: true, key: id + ":" + (reqId ?? ""), hour: hour, parts: parts)
+        }
+        return ClaudeRecord(hasId: false, key: "", hour: hour, parts: parts)
     }
 
-    private func ingestClaudeLine(_ line: Data) {
-        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              obj.string("type") == "assistant",
-              let msg = obj.dict("message"), let usage = msg.dict("usage"),
-              let date = ISO.parse(obj.string("timestamp")) else { return }
-        let model = msg.string("model") ?? "unknown"
-        if model == "<synthetic>" { return }
-        let hour = Int(date.timeIntervalSince1970 / 3600)
+    private static func parseClaudeUsage(_ p: inout JSONPull, scratch: inout [UInt8]) -> (Agg, [(model: String, agg: Agg)])? {
+        guard p.enterObject() else { return nil }
+        var input = 0, output = 0, cacheRead = 0, created = 0
+        var hasCC = false, c1h = 0, c5m = 0
+        var subParts: [(model: String, agg: Agg)] = []
 
-        var parts: [String: Agg] = [model: Self.agg(usage)]
-        // Sub-calls made inside a turn (e.g. the advisor) are listed as extra iterations with their own
-        // model; the top-level usage only covers the main model's iterations.
-        for it in usage["iterations"] as? [[String: Any]] ?? [] {
-            guard let sub = it.string("model"), sub != model, it.string("type") != "message" else { continue }
-            parts[sub, default: Agg(calls: 0)].add(Self.agg(it))
-        }
-        if msg.string("id")?.hasPrefix("msg_bdrk_") == true {
-            parts = Dictionary(uniqueKeysWithValues: parts.map { (Self.bedrockPrefix + $0.key, $0.value) })
+        while let k = p.nextKey() {
+            if k.equalsASCII("input_tokens") {
+                input = p.readIntOrSkip()
+            } else if k.equalsASCII("output_tokens") {
+                output = p.readIntOrSkip()
+            } else if k.equalsASCII("cache_read_input_tokens") {
+                cacheRead = p.readIntOrSkip()
+            } else if k.equalsASCII("cache_creation_input_tokens") {
+                created = p.readIntOrSkip()
+            } else if k.equalsASCII("cache_creation") {
+                if p.peekByte() == 0x7B && p.enterObject() {
+                    hasCC = true
+                    while let ck = p.nextKey() {
+                        if ck.equalsASCII("ephemeral_1h_input_tokens") { c1h = p.readIntOrSkip() }
+                        else if ck.equalsASCII("ephemeral_5m_input_tokens") { c5m = p.readIntOrSkip() }
+                        else { _ = p.skipValue() }
+                    }
+                } else {
+                    _ = p.skipValue()
+                }
+            } else if k.equalsASCII("iterations") {
+                if p.peekByte() == 0x5B && p.enterArray() {
+                    while p.hasNextElem() {
+                        if p.peekByte() == 0x7B && p.enterObject() {
+                            var itModel: String?
+                            var isMessageType = false
+                            var itIn = 0, itOut = 0, itCR = 0, itCreated = 0
+                            var itHasCC = false, it1h = 0, it5m = 0
+                            while let fk = p.nextKey() {
+                                if fk.equalsASCII("model") {
+                                    itModel = p.readOptString(scratch: &scratch)
+                                } else if fk.equalsASCII("type") {
+                                    if let t = p.readOptRawSpan() { isMessageType = t.equalsASCII("message") }
+                                } else if fk.equalsASCII("input_tokens") { itIn = p.readIntOrSkip() }
+                                else if fk.equalsASCII("output_tokens") { itOut = p.readIntOrSkip() }
+                                else if fk.equalsASCII("cache_read_input_tokens") { itCR = p.readIntOrSkip() }
+                                else if fk.equalsASCII("cache_creation_input_tokens") { itCreated = p.readIntOrSkip() }
+                                else if fk.equalsASCII("cache_creation") {
+                                    if p.peekByte() == 0x7B && p.enterObject() {
+                                        itHasCC = true
+                                        while let ck2 = p.nextKey() {
+                                            if ck2.equalsASCII("ephemeral_1h_input_tokens") { it1h = p.readIntOrSkip() }
+                                            else if ck2.equalsASCII("ephemeral_5m_input_tokens") { it5m = p.readIntOrSkip() }
+                                            else { _ = p.skipValue() }
+                                        }
+                                    } else {
+                                        _ = p.skipValue()
+                                    }
+                                } else {
+                                    _ = p.skipValue()
+                                }
+                            }
+                            if let m = itModel, !isMessageType {
+                                let okCC = itHasCC && (it1h + it5m == itCreated)
+                                subParts.append((m, Agg(input: itIn, output: itOut,
+                                                        cacheWrite5m: okCC ? it5m : itCreated,
+                                                        cacheWrite1h: okCC ? it1h : 0,
+                                                        cacheRead: itCR, calls: 1)))
+                            }
+                        } else {
+                            _ = p.skipValue()
+                        }
+                    }
+                } else {
+                    _ = p.skipValue()
+                }
+            } else {
+                _ = p.skipValue()
+            }
         }
 
-        guard let id = msg.string("id") else {
-            for (m, a) in parts { state.hours[hour, default: [:]][m, default: Agg()].add(a) }
+        // Fall back to the flat total when the breakdown does not add up.
+        let okCC = hasCC && (c1h + c5m == created)
+        let agg = Agg(input: input, output: output,
+                      cacheWrite5m: okCC ? c5m : created,
+                      cacheWrite1h: okCC ? c1h : 0,
+                      cacheRead: cacheRead, calls: 1)
+        return (agg, subParts)
+    }
+
+    private func foldClaudeRecord(_ rec: ClaudeRecord) {
+        if !rec.hasId {
+            for (m, a) in rec.parts { state.hours[rec.hour, default: [:]][m, default: Agg()].add(a) }
             changeCounter += 1
             return
         }
-        // Bedrock and Cowork transcripts often omit the request id; the message id alone is still unique.
-        let key = id + ":" + (obj.string("requestId") ?? "")
-        if var old = state.seen[key] {
+        if var old = state.seen[rec.key] {
             // Streaming logs the same message several times with growing counts; count only the growth.
-            for (m, a) in parts {
+            for (m, a) in rec.parts {
                 let prev = old.parts[m] ?? Agg(calls: 0)
                 let delta = a.growth(from: prev)
                 guard delta.total > 0 else { continue }
@@ -482,27 +655,17 @@ final class Ledger {
                 old.parts[m] = a.maxed(with: prev)
                 changeCounter += 1
             }
-            state.seen[key] = old
+            state.seen[rec.key] = old
         } else {
-            for (m, a) in parts { state.hours[hour, default: [:]][m, default: Agg()].add(a) }
-            state.seen[key] = Seen(hour: hour, parts: parts)
+            var partsMap: [String: Agg] = [:]
+            partsMap.reserveCapacity(rec.parts.count)
+            for (m, a) in rec.parts {
+                state.hours[rec.hour, default: [:]][m, default: Agg()].add(a)
+                partsMap[m] = a
+            }
+            state.seen[rec.key] = Seen(hour: rec.hour, parts: partsMap)
             changeCounter += 1
         }
-    }
-
-    private static func agg(_ usage: [String: Any]) -> Agg {
-        var a = Agg(input: usage.int("input_tokens"), output: usage.int("output_tokens"),
-                    cacheRead: usage.int("cache_read_input_tokens"), calls: 1)
-        let created = usage.int("cache_creation_input_tokens")
-        if let cc = usage.dict("cache_creation") {
-            a.cacheWrite1h = cc.int("ephemeral_1h_input_tokens")
-            a.cacheWrite5m = cc.int("ephemeral_5m_input_tokens")
-            // Fall back to the flat total when the breakdown does not add up.
-            if a.cacheWrite1h + a.cacheWrite5m != created { a.cacheWrite5m = created; a.cacheWrite1h = 0 }
-        } else {
-            a.cacheWrite5m = created
-        }
-        return a
     }
 
     /// Claude subscription/API turns, or only the ones Claude Code sent through Bedrock.
@@ -609,7 +772,8 @@ final class Ledger {
         var present = Set<String>()
         var changed = 0
         var newest = Date.distantPast
-        func visit(_ url: URL) {
+        var toScan: [(path: String, file: CodexFile)] = []
+        func collect(_ url: URL) {
             guard let v = try? url.resourceValues(forKeys: Set(keys)), let mtime = v.contentModificationDate,
                   mtime >= cutoff else { return }
             present.insert(url.path)
@@ -619,19 +783,17 @@ final class Ledger {
             var f = files[url.path] ?? CodexFile()
             if f.offset == size { return }
             if size < f.offset { f = CodexFile() } // rewritten; dedupe keys prevent double counting
-            f.offset = parseCodexRollout(url.path, from: f.offset, model: &f.model, into: &f.turns)
-            files[url.path] = f
-            changed += 1
+            toScan.append((url.path, f))
         }
         if full {
             hot = []
             for dir in ["sessions", "archived_sessions"] {
                 guard let en = fm.enumerator(at: root.appendingPathComponent(dir), includingPropertiesForKeys: keys) else { continue }
-                for case let url as URL in en where url.pathExtension == "jsonl" { visit(url) }
+                for case let url as URL in en where url.pathExtension == "jsonl" { collect(url) }
             }
             files = files.filter { present.contains($0.key) }
         } else {
-            for path in hot { visit(URL(fileURLWithPath: path)) }
+            for path in hot { collect(URL(fileURLWithPath: path)) }
             // Codex names the day folder by local date; UTC is covered too in case that ever differs.
             let fmt = DateFormatter()
             fmt.locale = Locale(identifier: "en_US_POSIX")
@@ -644,7 +806,18 @@ final class Ledger {
             for day in days {
                 let items = (try? fm.contentsOfDirectory(at: root.appendingPathComponent("sessions/\(day)"),
                                                          includingPropertiesForKeys: keys)) ?? []
-                for url in items where url.pathExtension == "jsonl" && !hot.contains(url.path) { visit(url) }
+                for url in items where url.pathExtension == "jsonl" && !hot.contains(url.path) { collect(url) }
+            }
+        }
+        if !toScan.isEmpty {
+            let scanned = parMapDynamic(toScan, chunkSize: 1) { item -> (String, CodexFile) in
+                var f = item.file
+                f.offset = parseCodexRollout(item.path, from: f.offset, model: &f.model, into: &f.turns)
+                return (item.path, f)
+            }
+            for (path, f) in scanned {
+                files[path] = f
+                changed += 1
             }
         }
         return (changed, newest)
@@ -655,20 +828,69 @@ final class Ledger {
     /// `input_tokens` includes the cached part and `output_tokens` the reasoning part, as in the OpenAI API.
     static func parseCodexRollout(_ path: String, from offset: UInt64 = 0, model: inout String,
                                   into turns: inout [CodexTurn]) -> UInt64 {
-        scanLines(path, from: offset) { line in
-            // Cheap prefilter; most lines are messages and tool output.
-            guard codexNeedles.contains(where: { contains(line, $0) }),
-                  let o = try? JSONSerialization.jsonObject(with: data(line)) as? [String: Any],
-                  let p = o.dict("payload") else { return }
-            if o.string("type") == "turn_context" { model = p.string("model") ?? model; return }
-            guard o.string("type") == "token_usage_record", let u = p.dict("usage"),
-                  let date = ISO.parse(o.string("timestamp")) else { return }
-            let cached = u.int("cached_input_tokens"), write = u.int("cache_write_input_tokens")
-            let agg = Agg(input: max(u.int("input_tokens") - cached - write, 0), output: u.int("output_tokens"),
-                          cacheWrite5m: write, cacheRead: cached, calls: 1)
+        var scratch: [UInt8] = []
+        return scanMappedLines(path, from: offset) { base, len in
+            // Cheap SIMD prefilter; most lines are messages and tool output.
+            guard codexNeedle1.contained(in: base, count: len) || codexNeedle2.contained(in: base, count: len) else { return }
+            var p = JSONPull(base, count: len)
+            guard p.enterObject() else { return }
+            var kind = 0 // 1 = turn_context, 2 = token_usage_record
+            var tsSpan: ByteSpan?
+            var hasPayload = false
+            var ctxModel: String?
+            var respId: String?
+            var hasUsage = false
+            var inTok = 0, cached = 0, cwrite = 0, outTok = 0, totalTok = 0
+
+            while let k = p.nextKey() {
+                if k.equalsASCII("type") {
+                    guard let t = p.readOptRawSpan() else { return }
+                    if t.equalsASCII("turn_context") { kind = 1 }
+                    else if t.equalsASCII("token_usage_record") { kind = 2 }
+                    else { return }
+                } else if k.equalsASCII("timestamp") {
+                    tsSpan = p.readOptRawSpan()
+                } else if k.equalsASCII("payload") {
+                    if p.peekByte() == 0x7B && p.enterObject() {
+                        hasPayload = true
+                        while let pk = p.nextKey() {
+                            if pk.equalsASCII("model") {
+                                ctxModel = p.readOptString(scratch: &scratch)
+                            } else if pk.equalsASCII("response_id") {
+                                respId = p.readOptString(scratch: &scratch)
+                            } else if pk.equalsASCII("usage") {
+                                if p.peekByte() == 0x7B && p.enterObject() {
+                                    hasUsage = true
+                                    while let uk = p.nextKey() {
+                                        if uk.equalsASCII("input_tokens") { inTok = p.readIntOrSkip() }
+                                        else if uk.equalsASCII("cached_input_tokens") { cached = p.readIntOrSkip() }
+                                        else if uk.equalsASCII("cache_write_input_tokens") { cwrite = p.readIntOrSkip() }
+                                        else if uk.equalsASCII("output_tokens") { outTok = p.readIntOrSkip() }
+                                        else if uk.equalsASCII("total_tokens") { totalTok = p.readIntOrSkip() }
+                                        else { _ = p.skipValue() }
+                                    }
+                                } else { _ = p.skipValue() }
+                            } else {
+                                _ = p.skipValue()
+                            }
+                        }
+                    } else { _ = p.skipValue() }
+                } else {
+                    _ = p.skipValue()
+                }
+            }
+
+            guard hasPayload else { return }
+            if kind == 1 {
+                if let m = ctxModel { model = m }
+                return
+            }
+            guard kind == 2, hasUsage, let ts = tsSpan, let secs = parseISO8601Seconds(ts) else { return }
+            let agg = Agg(input: max(inTok - cached - cwrite, 0), output: outTok,
+                          cacheWrite5m: cwrite, cacheRead: cached, calls: 1)
             // Forked threads copy their parent's records, so dedupe on the response id.
-            let key = p.string("response_id") ?? "\(o.string("timestamp") ?? "")|\(u.int("total_tokens"))"
-            turns.append(CodexTurn(key: key, hour: Int(date.timeIntervalSince1970 / 3600), model: model, agg: agg))
+            let key = respId ?? "\(ts.makeString())|\(totalTok)"
+            turns.append(CodexTurn(key: key, hour: secs / 3600, model: model, agg: agg))
         }
     }
 
@@ -697,7 +919,8 @@ final class Ledger {
         var present = Set<String>()
         var changed = 0
         var newest = Date.distantPast
-        func visit(_ url: URL, conversationId: String) {
+        var toScan: [(path: String, convId: String, file: CodexFile)] = []
+        func collect(_ url: URL, conversationId: String) {
             guard let v = try? url.resourceValues(forKeys: Set(keys)), let mtime = v.contentModificationDate,
                   mtime >= cutoff else { return }
             present.insert(url.path)
@@ -707,10 +930,7 @@ final class Ledger {
             var f = files[url.path] ?? CodexFile(offset: 0, model: "gemini", turns: [])
             if f.offset == size { return }
             if size < f.offset { f = CodexFile(offset: 0, model: "gemini", turns: []) }
-            f.offset = parseAntigravityTranscript(url.path, from: f.offset, conversationId: conversationId,
-                                                  model: &f.model, into: &f.turns)
-            files[url.path] = f
-            changed += 1
+            toScan.append((url.path, conversationId, f))
         }
         if full {
             hot = []
@@ -718,7 +938,7 @@ final class Ledger {
                 guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
                 for dir in dirs {
                     let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
-                    visit(transcript, conversationId: dir.lastPathComponent)
+                    collect(transcript, conversationId: dir.lastPathComponent)
                 }
             }
             files = files.filter { present.contains($0.key) }
@@ -726,7 +946,7 @@ final class Ledger {
             for path in hot {
                 let url = URL(fileURLWithPath: path)
                 let convId = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
-                visit(url, conversationId: convId)
+                collect(url, conversationId: convId)
             }
             // Cheap new-conversation discovery: only check brain folders modified in the last two hours.
             for root in roots {
@@ -735,8 +955,20 @@ final class Ledger {
                     let mtime = (try? dir.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
                     guard mtime >= hotCutoff else { continue }
                     let transcript = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
-                    if !hot.contains(transcript.path) { visit(transcript, conversationId: dir.lastPathComponent) }
+                    if !hot.contains(transcript.path) { collect(transcript, conversationId: dir.lastPathComponent) }
                 }
+            }
+        }
+        if !toScan.isEmpty {
+            let scanned = parMapDynamic(toScan, chunkSize: 4) { item -> (String, CodexFile) in
+                var f = item.file
+                f.offset = parseAntigravityTranscript(item.path, from: f.offset, conversationId: item.convId,
+                                                      model: &f.model, into: &f.turns)
+                return (item.path, f)
+            }
+            for (path, f) in scanned {
+                files[path] = f
+                changed += 1
             }
         }
         return (changed, newest)
@@ -745,7 +977,13 @@ final class Ledger {
     /// Strips Antigravity reasoning-effort suffixes (`-xhigh`, `-high`, `-tiered-high`, etc.) so efforts
     /// roll up under their base model id and match LiteLLM pricing keys.
     static func normalizeAntigravityModel(_ model: String) -> String {
-        model.replacingOccurrences(of: #"-(?:tiered-)?(?:none|low|medium|high|xhigh|max)$"#, with: "", options: .regularExpression)
+        var s = model
+        for suffix in ["-xhigh", "-medium", "-none", "-high", "-low", "-max"] where s.hasSuffix(suffix) {
+            s.removeLast(suffix.count)
+            if s.hasSuffix("-tiered") { s.removeLast(7) }
+            return s
+        }
+        return model
     }
 
     /// Appends one turn per PLANNER_RESPONSE or CHECKPOINT step with tokens from `offset`.
@@ -753,17 +991,39 @@ final class Ledger {
     /// omit `model` and inherit the conversation's last model.
     static func parseAntigravityTranscript(_ path: String, from offset: UInt64 = 0, conversationId: String,
                                            model: inout String, into turns: inout [CodexTurn]) -> UInt64 {
-        scanLines(path, from: offset) { line in
-            guard contains(line, antigravityNeedle),
-                  let o = try? JSONSerialization.jsonObject(with: data(line)) as? [String: Any],
-                  let type = o.string("type"), type == "PLANNER_RESPONSE" || type == "CHECKPOINT",
-                  let date = ISO.parse(o.string("created_at")) else { return }
-            if let raw = o.string("model"), !raw.isEmpty { model = normalizeAntigravityModel(raw) }
-            let agg = Agg(input: o.int("input_tokens"), output: o.int("output_tokens"),
-                          cacheWrite5m: o.int("cache_write_tokens"), cacheRead: o.int("cache_read_tokens"), calls: 1)
+        var scratch: [UInt8] = []
+        return scanMappedLines(path, from: offset) { base, len in
+            guard antigravityNeedle.contained(in: base, count: len) else { return }
+            var p = JSONPull(base, count: len)
+            guard p.enterObject() else { return }
+            var validType = false
+            var tsSpan: ByteSpan?
+            var lineModel: String?
+            var stepIdx = 0, inTok = 0, outTok = 0, cwTok = 0, crTok = 0
+
+            while let k = p.nextKey() {
+                if k.equalsASCII("type") {
+                    guard let t = p.readOptRawSpan(),
+                          t.equalsASCII("PLANNER_RESPONSE") || t.equalsASCII("CHECKPOINT") else { return }
+                    validType = true
+                } else if k.equalsASCII("created_at") {
+                    tsSpan = p.readOptRawSpan()
+                } else if k.equalsASCII("model") {
+                    lineModel = p.readOptString(scratch: &scratch)
+                } else if k.equalsASCII("step_index") { stepIdx = p.readIntOrSkip() }
+                else if k.equalsASCII("input_tokens") { inTok = p.readIntOrSkip() }
+                else if k.equalsASCII("output_tokens") { outTok = p.readIntOrSkip() }
+                else if k.equalsASCII("cache_write_tokens") { cwTok = p.readIntOrSkip() }
+                else if k.equalsASCII("cache_read_tokens") { crTok = p.readIntOrSkip() }
+                else { _ = p.skipValue() }
+            }
+
+            guard validType, let ts = tsSpan, let secs = parseISO8601Seconds(ts) else { return }
+            if let raw = lineModel, !raw.isEmpty { model = normalizeAntigravityModel(raw) }
+            let agg = Agg(input: inTok, output: outTok, cacheWrite5m: cwTok, cacheRead: crTok, calls: 1)
             guard agg.total > 0 else { return }
-            let key = "\(conversationId):\(o.int("step_index"))"
-            turns.append(CodexTurn(key: key, hour: Int(date.timeIntervalSince1970 / 3600), model: model, agg: agg))
+            let key = "\(conversationId):\(stepIdx)"
+            turns.append(CodexTurn(key: key, hour: secs / 3600, model: model, agg: agg))
         }
     }
 
@@ -930,9 +1190,135 @@ final class Ledger {
         state.antigravity = antigravityFiles
         state.opencode = opencodeTurns
         state.opencodeUpdated = opencodeUpdated
-        guard let data = try? JSONEncoder().encode(state) else { return }
+        let data = Self.encodeStateJSON(state)
         try? data.write(to: cacheFile, options: .atomic)
         dirty = false
         lastSave = Date()
+    }
+
+    /// Streams `State` into the exact `Codable`-compatible `claude-ledger.json` schema without reflection overhead.
+    static func encodeStateJSON(_ s: State) -> Data {
+        var w = FastJSONWriter(capacity: 256 * 1024)
+
+        @inline(__always)
+        func writeAgg(_ a: Agg) {
+            w.writeASCII("{\"input\":"); w.writeInt(a.input)
+            w.writeASCII(",\"output\":"); w.writeInt(a.output)
+            w.writeASCII(",\"cacheWrite5m\":"); w.writeInt(a.cacheWrite5m)
+            w.writeASCII(",\"cacheWrite1h\":"); w.writeInt(a.cacheWrite1h)
+            w.writeASCII(",\"cacheRead\":"); w.writeInt(a.cacheRead)
+            w.writeASCII(",\"calls\":"); w.writeInt(a.calls)
+            if let ticks = a.costTicks {
+                w.writeASCII(",\"costTicks\":"); w.writeInt(ticks)
+            }
+            w.writeByte(0x7D)
+        }
+
+        @inline(__always)
+        func writeCodexTurn(_ t: CodexTurn) {
+            w.writeASCII("{\"key\":"); w.writeString(t.key)
+            w.writeASCII(",\"hour\":"); w.writeInt(t.hour)
+            w.writeASCII(",\"model\":"); w.writeString(t.model)
+            w.writeASCII(",\"agg\":"); writeAgg(t.agg)
+            w.writeByte(0x7D)
+        }
+
+        func writeCodexFiles(_ map: [String: CodexFile]) {
+            w.writeByte(0x7B)
+            var first = true
+            for (path, f) in map {
+                if !first { w.writeByte(0x2C) }; first = false
+                w.writeString(path)
+                w.writeASCII(":{\"offset\":"); w.writeUInt64(f.offset)
+                w.writeASCII(",\"model\":"); w.writeString(f.model)
+                w.writeASCII(",\"turns\":[")
+                var firstT = true
+                for t in f.turns {
+                    if !firstT { w.writeByte(0x2C) }; firstT = false
+                    writeCodexTurn(t)
+                }
+                w.writeASCII("]}")
+            }
+            w.writeByte(0x7D)
+        }
+
+        w.writeASCII("{\"version\":"); w.writeInt(s.version)
+
+        w.writeASCII(",\"files\":{")
+        var first = true
+        for (path, mark) in s.files {
+            if !first { w.writeByte(0x2C) }; first = false
+            w.writeString(path); w.writeASCII(":{\"offset\":"); w.writeUInt64(mark.offset); w.writeByte(0x7D)
+        }
+
+        w.writeASCII("},\"seen\":{")
+        first = true
+        for (key, seen) in s.seen {
+            if !first { w.writeByte(0x2C) }; first = false
+            w.writeString(key); w.writeASCII(":{\"hour\":"); w.writeInt(seen.hour); w.writeASCII(",\"parts\":{")
+            var firstP = true
+            for (m, a) in seen.parts {
+                if !firstP { w.writeByte(0x2C) }; firstP = false
+                w.writeString(m); w.writeByte(0x3A); writeAgg(a)
+            }
+            w.writeASCII("}}")
+        }
+
+        w.writeASCII("},\"hours\":{")
+        first = true
+        for (h, byModel) in s.hours {
+            if !first { w.writeByte(0x2C) }; first = false
+            w.writeByte(0x22); w.writeInt(h); w.writeASCII("\":{")
+            var firstM = true
+            for (m, a) in byModel {
+                if !firstM { w.writeByte(0x2C) }; firstM = false
+                w.writeString(m); w.writeByte(0x3A); writeAgg(a)
+            }
+            w.writeByte(0x7D)
+        }
+        w.writeByte(0x7D)
+
+        if let grok = s.grok {
+            w.writeASCII(",\"grok\":{")
+            first = true
+            for (path, f) in grok {
+                if !first { w.writeByte(0x2C) }; first = false
+                w.writeString(path)
+                w.writeASCII(":{\"mtime\":"); w.writeDouble(f.mtime.timeIntervalSinceReferenceDate)
+                w.writeASCII(",\"turns\":[")
+                var firstT = true
+                for t in f.turns {
+                    if !firstT { w.writeByte(0x2C) }; firstT = false
+                    w.writeASCII("{\"key\":"); w.writeString(t.key)
+                    w.writeASCII(",\"hour\":"); w.writeInt(t.hour)
+                    w.writeASCII(",\"model\":"); w.writeString(t.model)
+                    w.writeASCII(",\"agg\":"); writeAgg(t.agg)
+                    w.writeByte(0x7D)
+                }
+                w.writeASCII("]}")
+            }
+            w.writeByte(0x7D)
+        }
+
+        if let codex = s.codex {
+            w.writeASCII(",\"codex\":"); writeCodexFiles(codex)
+        }
+        if let opencode = s.opencode {
+            w.writeASCII(",\"opencode\":{")
+            first = true
+            for (id, t) in opencode {
+                if !first { w.writeByte(0x2C) }; first = false
+                w.writeString(id); w.writeByte(0x3A); writeCodexTurn(t)
+            }
+            w.writeByte(0x7D)
+        }
+        if let updated = s.opencodeUpdated {
+            w.writeASCII(",\"opencodeUpdated\":"); w.writeInt64(updated)
+        }
+        if let antigravity = s.antigravity {
+            w.writeASCII(",\"antigravity\":"); writeCodexFiles(antigravity)
+        }
+        w.writeByte(0x7D)
+        return Data(w.buf)
     }
 }
