@@ -21,7 +21,7 @@ One compact, native-looking item in the menu bar. Click it for a dashboard with 
 **Menu bar**
 - One line, monochrome by default (tinted by macOS like every other menu bar item), or optional colored mode with amber/red alerts as usage climbs (`Settings > Show in menu bar > Colors`)
 - CPU and GPU with live sparklines, memory, battery, network upload/download speed
-- Claude Code limits as three slim gauges (5h session, weekly, per-model weekly such as Sonnet or Fable)
+- Claude Code limits as slim gauges (5h session when the plan has one, weekly, per-model weekly such as Sonnet or Fable)
 - Grok credits, Codex limits and Antigravity model quota gauges
 - Each item can be switched on or off; sampling every 0.5 to 5 seconds
 

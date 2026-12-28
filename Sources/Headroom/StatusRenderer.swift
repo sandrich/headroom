@@ -40,9 +40,8 @@ enum StatusRenderer {
             add(.network, network(store.net))
         }
         if Prefs.bool(Prefs.showClaude), store.claudeAvailable {
-            let l = store.claudeLimits
             add(.claude, gauges(symbol: "sparkle", fallback: "CC", tint: Palette.claude,
-                                   values: [l?.session?.percent, l?.weekly?.percent, l?.model?.percent]))
+                                   values: claudeGaugeValues(store.claudeLimits)))
         }
         if Prefs.bool(Prefs.showGrok), store.grokAvailable {
             add(.grok, gauges(symbol: "bolt.horizontal.circle", fallback: "GK", tint: Palette.grok, values: [store.grokPlan?.percent]))
@@ -200,8 +199,16 @@ enum StatusRenderer {
         return row([icon("network", "NET", tint: Palette.netDown), lines], spacing: 3)
     }
 
-    /// Symbol plus one slim vertical gauge per value (Claude: 5h, week, model; Grok: credits).
+    /// Active Claude limit percentages for the menu bar gauges, omitting absent windows (such as 5h on verified Ultra).
+    static func claudeGaugeValues(_ limits: ClaudeLimits?) -> [Double?] {
+        guard let limits else { return [nil] }
+        let active = [limits.session?.percent, limits.weekly?.percent, limits.model?.percent].compactMap { $0 }
+        return active.isEmpty ? [nil] : active
+    }
+
+    /// Symbol plus one slim vertical gauge per value (Claude: active limits; Grok: credits).
     private static func gauges(symbol name: String, fallback: String, tint t: NSColor, values: [Double?]) -> Segment {
+        let values = values.isEmpty ? [nil] : values
         let barW: CGFloat = 3, barH: CGFloat = 14, spacing: CGFloat = 1.5
         let w = CGFloat(values.count) * barW + CGFloat(values.count - 1) * spacing
         let bars: Segment = (w, { x in

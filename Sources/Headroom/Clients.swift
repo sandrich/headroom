@@ -118,11 +118,15 @@ final class ClaudeLimitsClient {
         return Creds(token: token, expiresAt: exp, plan: Self.planName(oauth.string("subscriptionType"), oauth.string("rateLimitTier")))
     }
 
-    private static func planName(_ sub: String?, _ tier: String?) -> String? {
-        guard let sub else { return nil }
-        var name = sub.prefix(1).uppercased() + sub.dropFirst()
-        if let tier, let r = tier.range(of: #"\d+x"#, options: .regularExpression) { name += " " + tier[r] }
-        return name
+    /// Maps Claude Code's OAuth subscription and rate-limit tier to Anthropic's current plan names
+    /// (since Oct 2026: Max 5x -> Max, Max 20x -> Ultra, without multiplier suffixes).
+    static func planName(_ sub: String?, _ tier: String?) -> String? {
+        if let t = tier?.lowercased() {
+            if t.contains("ultra") || t.contains("max_20x") { return "Ultra" }
+            if t.contains("max_5x") { return "Max" }
+        }
+        guard let sub, !sub.isEmpty else { return nil }
+        return sub.prefix(1).uppercased() + sub.dropFirst()
     }
 
     func fetch() async throws -> ClaudeLimits {
@@ -136,7 +140,11 @@ final class ClaudeLimitsClient {
             "User-Agent": "claude-code/2.1 headroom",
         ])
 
-        var result = ClaudeLimits(all: [], plan: creds.plan, fetchedAt: Date(), account: account)
+        return Self.parse(json, plan: creds.plan, account: account)
+    }
+
+    static func parse(_ json: [String: Any], plan: String? = nil, account: String? = nil, now: Date = Date()) -> ClaudeLimits {
+        var result = ClaudeLimits(all: [], plan: plan, fetchedAt: now, account: account)
         let limits = json["limits"] as? [[String: Any]] ?? []
         let shares = json["weekly_scoped_shares"] as? [[String: Any]] ?? []
 
@@ -169,20 +177,23 @@ final class ClaudeLimitsClient {
             result.all.append(entry)
         }
 
-        // Older response shape without the `limits` array.
-        if result.session == nil, let fh = json.dict("five_hour") {
-            let e = LimitEntry(id: "five_hour", name: "Session (5h)", percent: fh.double("utilization") ?? 0,
-                               resetsAt: ISO.parse(fh.string("resets_at")), window: 5 * 3600)
-            result.session = e
-            result.all.insert(e, at: 0)
+        // Older response shape without the `limits` array. Skip when `limits` is present so plans
+        // without a 5h session limit (verified Ultra) do not resurrect a stale legacy `five_hour` field.
+        if limits.isEmpty {
+            if let fh = json.dict("five_hour"), let pct = fh.double("utilization") {
+                let e = LimitEntry(id: "five_hour", name: "Session (5h)", percent: pct,
+                                   resetsAt: ISO.parse(fh.string("resets_at")), window: 5 * 3600)
+                result.session = e
+                result.all.insert(e, at: 0)
+            }
+            if let sd = json.dict("seven_day"), let pct = sd.double("utilization") {
+                let e = LimitEntry(id: "seven_day", name: "Weekly", percent: pct,
+                                   resetsAt: ISO.parse(sd.string("resets_at")), window: 7 * 86400)
+                result.weekly = e
+                result.all.append(e)
+            }
         }
-        if result.weekly == nil, let sd = json.dict("seven_day") {
-            let e = LimitEntry(id: "seven_day", name: "Weekly", percent: sd.double("utilization") ?? 0,
-                               resetsAt: ISO.parse(sd.string("resets_at")), window: 7 * 86400)
-            result.weekly = e
-            result.all.append(e)
-        }
-        result.spend = Self.parseSpend(json)
+        result.spend = parseSpend(json)
         return result
     }
 

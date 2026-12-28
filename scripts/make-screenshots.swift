@@ -106,7 +106,7 @@ func makeDemoStore(highSeverity: Bool = false) -> Store {
     store.claudeLimits = ClaudeLimits(
         session: claudeSession, weekly: claudeWeekly, model: claudeSonnet,
         all: [claudeSession, claudeWeekly, claudeSonnet],
-        plan: "Max 20x", spend: claudeSpend, fetchedAt: now
+        plan: "Max", spend: claudeSpend, fetchedAt: now
     )
 
     // Antigravity limits
