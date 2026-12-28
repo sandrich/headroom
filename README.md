@@ -10,24 +10,28 @@
 
 # Headroom
 
-A tiny macOS menu bar app that shows how much headroom you have left: on your machine (CPU, GPU, memory, battery) and on your AI coding plans (Claude Code and Grok), plus your Claude spend on AWS Bedrock.
+A tiny macOS menu bar app that shows how much headroom you have left: on your machine (CPU, GPU, memory, battery, network) and on your AI coding plans (Claude Code, Codex, Antigravity, Grok, OpenCode), plus your Claude spend on AWS Bedrock.
 
 One compact, native-looking item in the menu bar. Click it for a dashboard with live graphs; hover an item to see what is using it.
 
-<p align="center"><img src="docs/screenshot.png" alt="Headroom menu bar item and dashboard" width="720"></p>
+<p align="center"><img src="docs/screenshot.png" alt="Headroom menu bar item and dashboard" width="740"></p>
 
 ## Features
 
 **Menu bar**
-- One line, monochrome, tinted by macOS like every other menu bar item
+- One line, monochrome by default (tinted by macOS like every other menu bar item), or optional colored mode with amber/red alerts as usage climbs (`Settings > Show in menu bar > Colors`)
 - CPU and GPU with live sparklines, memory, battery, network upload/download speed
-- Claude Code limits as three slim gauges (5h session, weekly, per-model weekly such as Fable)
+- Claude Code limits as three slim gauges (5h session, weekly, per-model weekly such as Sonnet or Fable)
 - Grok credits, Codex limits and Antigravity model quota gauges
 - Each item can be switched on or off; sampling every 0.5 to 5 seconds
+
+<p align="center"><img src="docs/menubar.png" alt="Headroom menu bar strip in monochrome and colored modes, dark and light" width="740"></p>
 
 **Hover**
 - CPU, GPU, memory, battery, network: top apps (helper processes are grouped under their app)
 - Claude, Grok, Codex, Antigravity: exact limit percentages and reset times
+
+<p align="center"><img src="docs/hover.png" alt="Headroom hover panels for top CPU, top network, and Antigravity limits" width="740"></p>
 
 **Dashboard**
 - Live charts for CPU (with per-core bars), GPU, memory and network (with interface, IP and daily totals); battery state, power draw, health and cycles
@@ -37,25 +41,26 @@ One compact, native-looking item in the menu bar. Click it for a dashboard with 
 - Codex plan limits, including the workspace spend limit and prepaid credits when the plan has them
 - Antigravity model quota (5h and weekly limits per model group) with reset countdowns and pace markers
 - AWS Bedrock: account-wide Claude tokens and estimated cost from CloudWatch, or, without AWS access, the Claude Code sessions that ran through Bedrock
-- Combined token usage for Claude Code, Grok and Bedrock: today, last 7 days, last 30 days, tokens and cost, a 30-day chart by model family, and a per-model table, similar to [ccusage](https://github.com/ryoppippi/ccusage)
+- Combined token usage for Claude Code, Codex, Antigravity, OpenCode, Grok and Bedrock: today, last 7 days, last 30 days, tokens and cost, a 30-day chart by model family, and a per-model table, similar to [ccusage](https://github.com/ryoppippi/ccusage)
 
-Providers you do not use are hidden automatically.
+Providers you do not use are hidden automatically, and active limit cards balance across both columns.
 
 **Keep awake** (like Amphetamine or `caffeinate`)
 - Keep the Mac from idle sleeping for 1, 2, 4 or 8 hours, or indefinitely, from the cup menu in the dashboard footer
 - Option-click the menu bar item to toggle it; a cup appears in the menu bar while it is on
-- Optional: stay awake while Claude Code or Grok is working (any transcript written in the last 10 minutes), so long agent runs are not cut off by sleep
+- Optional: stay awake while an AI coding agent is working (Claude Code, Codex, Antigravity, Grok or OpenCode transcript written in the last 10 minutes), so long runs are not cut off by sleep
 - Optionally keep the display on too
 - Uses a standard power assertion (visible in `pmset -g assertions`), released automatically if Headroom quits; closing the lid still sleeps
 
 ## Requirements
 
-- macOS 14 or newer (built and tested on Apple Silicon)
-- Xcode command line tools (Swift 5.9+)
+- macOS 14 or newer (universal Apple Silicon and Intel)
+- Xcode command line tools (Swift 5.9+, only needed to build from source)
 - Optional: [Claude Code](https://claude.com/claude-code) signed in with a Claude subscription
-- Optional: the [Grok CLI](https://x.ai/cli) signed in (`grok login`)
-- Optional: Codex signed in, through the ChatGPT desktop app or the Codex CLI (`codex login`)
+- Optional: [Codex](https://openai.com/codex) signed in, through the ChatGPT desktop app or the Codex CLI (`codex login`)
 - Optional: [Antigravity CLI](https://antigravity.google) (`agy` 1.5.22+) signed in (`agy login`)
+- Optional: [OpenCode](https://opencode.ai) local session database (`~/.local/share/opencode/opencode.db`)
+- Optional: the [Grok CLI](https://x.ai/cli) signed in (`grok login`)
 - Optional: the [AWS CLI](https://aws.amazon.com/cli/) with a profile that can call `cloudwatch:GetMetricData` in your Bedrock regions
 
 ## Install
@@ -93,13 +98,14 @@ Everything is sampled locally and cheaply. Steady-state cost is around 1% of one
 | Network | 64-bit `en*` interface byte counters via `sysctl NET_RT_IFLIST2`; top apps via `nettop -t external` while hovering |
 | Top apps | `libproc` (`proc_pid_rusage`) and per-client GPU time from the GPU driver's IORegistry entries; only sampled while a hover panel is open |
 | Claude Code limits | The usage endpoint Claude Code itself uses, authenticated with Claude Code's OAuth token from the login keychain (read via `/usr/bin/security`; never stored, logged or refreshed by Headroom) |
-| Claude Code tokens | `~/.claude/projects/**/*.jsonl`, plus Cowork sessions from the desktop app (`~/Library/Application Support/Claude*/local-agent-mode-sessions/**/.claude/projects`), tailed incrementally by byte offset and cached in `~/Library/Application Support/Headroom` |
+| Claude Code tokens | `~/.claude/projects/**/*.jsonl`, plus Cowork sessions from the desktop app (`~/Library/Application Support/Claude*/local-agent-mode-sessions/**/.claude/projects`), memory-mapped and tailed incrementally by byte offset with a `SIMD16` prefilter + zero-copy JSON pull parser, cached in `~/Library/Application Support/Headroom` |
 | Grok credits | The billing endpoint the Grok CLI's `/usage` uses, with the CLI's token from `~/.grok/auth.json`. If that token has expired, Headroom runs `grok models` once so the CLI refreshes it; Headroom never writes the file. |
 | Grok tokens | `~/.grok/sessions/*/*/usage.json` |
 | Codex limits | The usage endpoint Codex itself uses (`chatgpt.com/backend-api/wham/usage`), with the ChatGPT token from `~/.codex/auth.json`, written by the Codex CLI or the ChatGPT desktop app. Headroom never refreshes or writes it. |
 | Codex tokens | `token_usage_record` lines in `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex/archived_sessions`, deduplicated by response id |
 | Antigravity limits | `agy usage --json` (refreshed every 3 minutes in the background and on opening the dashboard; auth stays inside `agy`) |
 | Antigravity tokens | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` (tailed incrementally by byte offset, reasoning-effort suffixes rolled up to the base model id) |
+| OpenCode tokens | `~/.local/share/opencode/opencode.db` (`session_message` rows read incrementally by `time_updated` using SQLite blob range I/O on only the head and tail of each row) |
 | Bedrock (Claude Code) | Claude Code and Cowork transcripts whose message ids start with `msg_bdrk_`, kept apart from subscription usage |
 | Bedrock (account-wide) | `aws cloudwatch get-metric-data` with a `SEARCH` over the `AWS/Bedrock` token and invocation metrics for every Claude model id, hourly sums for 30 days, refreshed every 30 minutes and cached per region. Credentials stay with the AWS CLI (SSO, `credential_process` and so on all work). When CloudWatch has data it replaces the local Bedrock figures, since it already includes them. |
 | Updates | [Sparkle](https://sparkle-project.org), reading `appcast.xml` from the latest GitHub release; updates are verified against the EdDSA public key in `Info.plist` |
@@ -136,15 +142,17 @@ swift test                                      # unit tests (Swift Testing)
 Source layout (`Sources/Headroom`):
 
 - `main.swift`: app delegate, timers, status item, popover
-- `SystemSampler.swift`: CPU, GPU, memory, battery
+- `Store.swift`: observable app state, color palette, preferences
+- `SystemSampler.swift`: CPU, GPU, memory, battery, network
 - `Consumers.swift`: per-app top consumers for the hover panels
-- `Clients.swift`: Claude Code and Grok plan limits, Bedrock CloudWatch usage
-- `Ledger.swift`: token ledger, pricing, summaries
-- `StatusRenderer.swift`: draws the menu bar strip
+- `Clients.swift`: Claude Code, Codex, Antigravity, Grok plan limits, and Bedrock CloudWatch usage
+- `Ledger.swift`, `FastJSON.swift`: parallel SIMD + zero-copy token ledger, pricing, summaries, and streaming cache writer
+- `StatusRenderer.swift`: draws the menu bar strip (monochrome template and colored modes)
 - `PopoverView.swift`, `Hover.swift`: SwiftUI dashboard and hover panels
 - `KeepAwake.swift`: keep awake power assertion
+- `Util.swift`: formatting, fast ISO-8601 parsing, process runner
 
-`scripts/make-icon.swift` regenerates `Resources/AppIcon.icns`, `scripts/make-banner.swift` regenerates `docs/banner.png`.
+`scripts/make-icon.swift` regenerates `Resources/AppIcon.icns`, `scripts/make-banner.swift` regenerates `docs/banner.png`, and `scripts/make-screenshots.swift` regenerates the demo showcase PNGs in `docs/` using Headroom's own views.
 
 Tests live in `Tests/HeadroomTests` and run on every push and pull request.
 
